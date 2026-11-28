@@ -336,7 +336,7 @@ fn back_list(kind: u32) -> This {
         return back as This;
     }
     let mut back = super::boxed(kind, std::ptr::null(), false);
-    back.borrow_recording = false;
+    back.borrow_recording = super::borrow_recording();
     let list: This = Box::into_raw(back).cast_const().cast();
     super::close(list);
     list

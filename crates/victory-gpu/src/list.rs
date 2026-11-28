@@ -605,6 +605,13 @@ fn new_list(
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
+/// `VICTORY_BORROW_RECORDING` (see [`boxed`]).
+#[cfg(windows)]
+pub(crate) fn borrow_recording() -> bool {
+    static BORROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BORROW.get_or_init(|| crate::switch::on("VICTORY_BORROW_RECORDING"))
+}
+
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
@@ -637,8 +644,16 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
                     None
                 }
             }),
+        // `VICTORY_BORROW_RECORDING=1`: the title's own lists too (not only
+        // `VICTORY_THIN`'s) give their host list up when submitted and take
+        // one from the pool ([`fresh_list`]) at their next reset, instead of
+        // a new closed one at once. Each list the title has then holds a host
+        // list only while it records: the title keeps some 730 lists, and on
+        // an RX 6900 XT under Windows ~1,100 host lists alive (each with its
+        // allocators, prelude and indirect budget) ended every run with
+        // "Kernel memory failure" in the world's first minutes.
         #[cfg(windows)]
-        borrow_recording: false,
+        borrow_recording: !thin && borrow_recording(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
