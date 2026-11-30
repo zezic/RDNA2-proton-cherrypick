@@ -117,6 +117,13 @@ const FAULTS_ALL: usize = 2048;
 /// [`FAULTS_ALL`]). With ray tracing the bound is met in the first minute
 /// (run play-1126-0921: at 63 s), and from then on 130-500 pages a frame that
 /// the walking programs touch have no copy for the rest of the run.
+/// Ours: whether pages go in place eagerly (`VICTORY_BVH_EAGER=1`, off by default): all placeable pages at the first
+/// walk, and a faulting page's whole stretch. Tests whether first-touch zeros (`late`) break the builder's output.
+fn bvh_eager() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_EAGER").is_some_and(|v| v == "1"))
+}
+
 fn faults_all() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -1178,6 +1185,12 @@ impl Memory {
                 continue;
             }
             if in_place() && self.put_in_place(page) {
+                // Ours (`VICTORY_BVH_EAGER=1`): a first-touch fault places the page's whole stretch, not just its
+                // cell, so the builder's next reads near it (LeafRehydration's `late` faults) find it there.
+                if bvh_eager() {
+                    let start = page * PAGE / STRETCH * STRETCH;
+                    let _ = self.put_whole(start, STRETCH);
+                }
                 continue;
             }
             if made < FAULTS && self.faulted < all {
@@ -1539,6 +1552,14 @@ pub(crate) fn ready(
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
+        // Ours (`VICTORY_BVH_EAGER=1`): every page that can go in place does so at once, before the first walk
+        // (instead of on first touch, where that frame's reads are zero).
+        if bvh_eager()
+            && let Some(m) = guard.as_mut()
+        {
+            let (lo, hi) = crate::um::SPACE;
+            let _ = m.put_whole(lo as u64, (hi - lo) as u64);
+        }
     }
     let m = guard.as_mut()?;
     #[cfg(feature = "diagnostics")]
