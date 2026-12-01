@@ -145,6 +145,7 @@ def main() -> int:
     ap.add_argument("--cutscene", action="store_true", help="record the scripted intro cutscene")
     ap.add_argument("--prepare", action="store_true", help="record all title pipelines through the world, then exit")
     ap.add_argument("--prepare-quiet", type=int, default=120, help="seconds of no new pipelines before a prepare run ends")
+    ap.add_argument("--best", action="store_true", help="add the tuned switches measured on this machine")
     ap.add_argument("--extra", default="", help="more VAR=value arguments")
     ap.add_argument("--exe", default="", help="victory.exe to run (default: the built one)")
     ap.add_argument("--wait-gameplay", type=int, default=360)
@@ -163,6 +164,12 @@ def main() -> int:
     if args.exe:
         env["EXE"] = str(Path(args.exe).resolve())
     extra = args.extra
+    if args.best:
+        extra += (
+            " VICTORY_CP_SHARE_ROOTS=1 VICTORY_CP_JOIN_SUBMITS=1"
+            " VICTORY_BIND_FILTER=1 VICTORY_BORROW_RECORDING=1"
+            " VICTORY_BVH_EAGER=1 VICTORY_HOIST_LOADS=1"
+        )
     if args.prepare:
         extra += f" VICTORY_PREPARE=1 VICTORY_PREPARE_QUIET={args.prepare_quiet}"
     cmd = (
