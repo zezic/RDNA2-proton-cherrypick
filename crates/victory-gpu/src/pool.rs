@@ -54,7 +54,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let_go(block);
     }
     let dropped_stg = if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = limit;
+        let staging_limit = limit.min(STAGING_KEPT);
         pool.reclaim(tick, staging_limit, true)
     } else {
         Vec::new()
@@ -78,6 +78,11 @@ fn spares(memory: Option<[u64; 4]>) -> usize {
 /// in-flight GPU work and deferred command lists ample time to drain before
 /// a heap piece is reused or a 64 MiB heap block is retired).
 const REST: u64 = 5000;
+/// Staging pieces are only dropped after every list that recorded a copy from
+/// them has finished executing and cleared `BURY_LAG`, so 500 ms is ample
+/// while preventing quarantined upload blocks from overflowing Linux GTT.
+/// (giritsu/VIctory-xmem 720129b.)
+const STAGING_REST: u64 = 500;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -237,6 +242,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Milliseconds a returned piece rests before reuse.
+    rest_ms: u64,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
@@ -244,12 +251,17 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
+        Pool::new_with_rest(most, REST)
+    }
+
+    const fn new_with_rest(most: usize, rest_ms: u64) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
             resting_bytes: 0,
             spare: 0,
             most,
+            rest_ms,
             retry_growth_at: 0,
         }
     }
@@ -419,7 +431,7 @@ impl<B: Clone> Pool<B> {
             block.out = block.out.saturating_sub(piece.len);
         }
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + self.rest_ms, piece));
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -477,7 +489,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new_with_rest(STAGING_KEPT, STAGING_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
