@@ -49,7 +49,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 
 use super::{HOST_NON_PIXEL_SHADER_RESOURCE, Inputs};
 use crate::external::FrameInputs;
-use crate::host::HostList;
+use crate::host::{HostList, transition};
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -310,6 +310,77 @@ pub(crate) fn copy_hudless(list: &HostList, target: This) {
     }
     list.keep(&hudless.texture);
     list.defer_host(|| HUDLESS_SUBMITTED.store(true, Ordering::Release));
+}
+
+/// Before the runtime composites the title's interface plane onto the output
+/// frame (and before the F3 panel is drawn on it), recorded into `list`: the
+/// scene alone copied as the HUD-less colour, for the next present. The
+/// generator makes its frames from this and takes the interface from the
+/// real frame, so the HUD, menus and the panel stay crisp.
+pub(crate) fn copy_hudless_scene(
+    list: &HostList,
+    source: &ID3D12Resource,
+    source_state: u32,
+) -> Option<()> {
+    const COPY_SOURCE: u32 = 0x800;
+    const COPY_DEST: u32 = 0x400;
+    static FORMAT: Once = Once::new();
+    // SAFETY: a live texture.
+    let desc = unsafe { source.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+    {
+        FORMAT.call_once(|| {
+            tracing::warn!(
+                format = desc.Format.0,
+                width = desc.Width,
+                height = desc.Height,
+                "FidelityFX frame generation: the scene frame is not plain RGBA8; its frames interpolate the interface"
+            );
+        });
+        return None;
+    }
+    let hudless = hudless_texture(&desc)?;
+    let mut barriers = Vec::with_capacity(3);
+    if source_state != COPY_SOURCE {
+        barriers.push(transition(
+            source,
+            D3D12_RESOURCE_STATES(source_state as i32),
+            D3D12_RESOURCE_STATES(COPY_SOURCE as i32),
+        ));
+    }
+    if let Some(barrier) = list.move_texture(&hudless, COPY_DEST) {
+        barriers.push(barrier);
+    }
+    if !barriers.is_empty() {
+        // SAFETY: an open list and a live source texture.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
+    // SAFETY: an open list; both textures are live and held by this list.
+    unsafe { list.list.CopyResource(&hudless.texture, source) };
+    let mut after = Vec::with_capacity(2);
+    if let Some(barrier) = list.move_texture(&hudless, HOST_NON_PIXEL_SHADER_RESOURCE) {
+        after.push(barrier);
+    }
+    if source_state != COPY_SOURCE {
+        after.push(transition(
+            source,
+            D3D12_RESOURCE_STATES(COPY_SOURCE as i32),
+            D3D12_RESOURCE_STATES(source_state as i32),
+        ));
+    }
+    if !after.is_empty() {
+        // SAFETY: as above; the source goes back to how the caller had it.
+        unsafe { list.list.ResourceBarrier(&after) };
+    }
+    list.keep(source);
+    list.keep(&hudless.texture);
+    // Taken by `prepare` on this same list, right after this call.
+    HUDLESS_SUBMITTED.store(true, Ordering::Release);
+    Some(())
 }
 
 /// At a present: the HUD-less frame, if one was submitted since the last.

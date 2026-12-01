@@ -8260,6 +8260,13 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // Frame generation takes the scene alone as its HUD-less colour,
+            // before this runtime composites the title's interface plane and
+            // draws the F3 panel on the output frame: the generated frames
+            // interpolate the scene, and the interface stays crisp.
+            if crate::framegen::velocity::hudless_wanted() {
+                crate::framegen::velocity::copy_hudless_scene(copy, texture, state_u32);
+            }
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {

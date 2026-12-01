@@ -766,6 +766,19 @@ impl Presentation {
             return false;
         }
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
+        if reset && self.next_id > 0 {
+            // A gap in the presents (or the title resetting) restarts the
+            // interpolation; a run of these is what a juddering picture is.
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+                tracing::info!(
+                    frame,
+                    last = self.last_frame,
+                    title_reset = input.frame.reset,
+                    "FidelityFX frame generation: interpolation reset (a present was skipped)"
+                );
+            }
+        }
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
