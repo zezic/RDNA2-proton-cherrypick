@@ -1,0 +1,16 @@
+[Unit]
+Description=Keep the running title on the Punktfunk streamed output
+After=graphical-session.target
+PartOf=graphical-session.target
+# Sway and the Punktfunk host own the outputs; this only moves a window.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/Work/GTA/RDNA2-proton-cherrypick/tools/keep-game-on-stream.sh
+Restart=always
+RestartSec=2
+Nice=10
+
+[Install]
+WantedBy=default.target
