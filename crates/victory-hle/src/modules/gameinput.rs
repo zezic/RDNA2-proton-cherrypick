@@ -730,17 +730,32 @@ impl State {
             raw: mouse.raw,
             wheel: mouse.wheel,
         };
+        // A tutorial can ask for a pad chord ("hold LB and press X to heal")
+        // that native keyboard actions do not express. While the F4 walk
+        // layout's LB key (Tab or Mouse4) is held, feed the whole F4 layout
+        // to the stand-in pad as well, so the chord reaches the title. The
+        // rest of the time only the A keys are forwarded, as before.
+        let forward_pad = *NATIVE
+            && binds::current_layout().iter().any(|&(vk, part)| {
+                matches!(part, Part::Button(bit) if bit == LEFT_SHOULDER)
+                    && (vk == TAB || vk == 0x05)
+                    && pressed(&keys, &mouse, vk)
+            });
         let (pad_keys, pad_mouse): (Vec<KeyState>, &Mouse) =
             if *NATIVE {
                 // Native mode does not feed the stand-in pad from the keyboard.
                 // Keep the keys the bindings file gives the A button (F4 rebinds
                 // included), so the title's pad-only dialogs (store/network) can
                 // be dismissed without leaving native input.
-                let a_keys: Vec<u8> = binds::current_layout()
-                    .into_iter()
-                    .filter_map(|(vk, part)| matches!(part, Part::Button(bit) if bit == A).then_some(vk))
-                    .collect();
-                (keys.iter().copied().filter(|k| a_keys.contains(&k.virtual_key)).collect(), &motion_only)
+                if forward_pad {
+                    (keys.clone(), &mouse)
+                } else {
+                    let a_keys: Vec<u8> = binds::current_layout()
+                        .into_iter()
+                        .filter_map(|(vk, part)| matches!(part, Part::Button(bit) if bit == A).then_some(vk))
+                        .collect();
+                    (keys.iter().copied().filter(|k| a_keys.contains(&k.virtual_key)).collect(), &motion_only)
+                }
             } else {
                 (keys.clone(), mouse)
             };
