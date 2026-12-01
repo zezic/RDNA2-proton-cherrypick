@@ -114,6 +114,27 @@ figures as `tools/bench-headless.py` in a live session.
 title asks for the same decoded texture repeatedly), but the cutscene runs
 measured here were not improved by it; keep it optional.
 
+## Other RT-on levers tried at 0.5 scale
+
+The scripted cutscene was recorded at 0.5 scale with ray tracing on; the rows
+below are grouped by draw count, because the cutscene's shots differ in scene
+load.
+
+| setting | mean fps | 1.5k–2.5k draws | 2.5k–4k draws | 4k+ draws |
+|---|---:|---:|---:|---:|
+| 0.5, UI plane on | 38.3 | 44.1 | 30.3 | 25.0 |
+| 0.5, `VICTORY_UI_PLANE=0` | 41.8 | 45.2 | 31.9 | 24.7 |
+| Series S profile, 720p→1080p FSR | 24.4 | 25.3 | 21.4 | 16.6 |
+
+- Turning the 4K UI plane off is worth about 2–3 fps at 0.5, but the heavy
+  shots stay near 30 fps: the UI is not the main fixed cost.
+- The title's own Series S/FidelityFX path is **slower** here (≈24–29 fps),
+  not faster, so the console profile is not a route to 60.
+- With ray tracing on, the remaining heavy work tracks the draw count/scene
+  complexity, not output resolution or UI. A title-side LOD/shadow/RT quality
+  cut would be the next thing to try; a GPU pass breakdown (RGP) was not
+  available in this session.
+
 ## Still open
 
 - 60 fps at 1080p on this title with this card was not reached. It is bounded
