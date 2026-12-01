@@ -119,9 +119,10 @@ measured here were not improved by it; keep it optional.
 - 60 fps at 1080p on this title with this card was not reached. It is bounded
   by GPU work that scales poorly with render resolution; a title-side quality
   reduction (fewer ray-traced or shadowed draws) would be needed.
-- The `VICTORY_THIN_URGENT`, `VICTORY_WIDE_WORKERS`, `VICTORY_WIDE_CHUNK` and
-  `VICTORY_PAGE_MOVE_MB` runtime switches were not exhaustively swept; the
-  defaults were kept.
+- `VICTORY_WIDE_WORKERS=8 VICTORY_WIDE_CHUNK=4 VICTORY_WAKE_ONE=1` was tried
+  on the same cutscene and made the worst frame worse (228 → 460 ms, more
+  >100 ms stalls), so those defaults stay. `VICTORY_THIN_URGENT`,
+  `VICTORY_PAGE_MOVE_MB` and `VICTORY_CARD_TITLE_MB` were not swept.
 - The upstream `PedroRBC` branch has only a README change since `322722a`
   (frame-rate table) at the time of writing; `giritsu`'s `d44116d` is the
   source of `keep_in_ram`.
