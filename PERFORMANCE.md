@@ -118,7 +118,15 @@ the scene:
 VICTORY_CP_SHARE_ROOTS=1
 VICTORY_CP_JOIN_SUBMITS=1
 VICTORY_BIND_FILTER=1
+VICTORY_BORROW_RECORDING=1
+VICTORY_BVH_EAGER=1
+VICTORY_HOIST_LOADS=1
 ```
+
+`VICTORY_HOIST_LOADS=1` changes the shader cache key: the first run
+rebuilds the pipelines (91,487 here, one-time), then the cutscene's light
+shots gain ~3 %. Leave `VICTORY_FRAME_INTERVAL_MS` at its default 10 ms;
+60 fps (`VICTORY_FRAME_INTERVAL_MS=16.667`) measured worse (30.8 vs 33.2 fps).
 
 `--scale 0.5` is the performance setting (960×540 → 1080p, about +6 fps and
 much less VRAM pressure); `0.67` (1280×720) is the middle ground. The
@@ -191,7 +199,9 @@ CP/join/bind-filter switches.
   fps, 29 stalls >80 ms). Neither is enabled.
 - **Hardware RT is worse here** (`VICTORY_BVH_HARDWARE=1`: 29.7 vs 32.7
   fps). `VICTORY_THIN_URGENT=0` was neutral. Series S/FidelityFX was worse
-  (24.4 fps).
+  (24.4 fps). `VICTORY_FRAME_INTERVAL_MS=16.667` was worse (30.8 vs 33.2),
+  and `VICTORY_POOL_MOVE=1` was neutral (32.9 vs 33.2, heavy shots 24.5 vs
+  25.2). None of those is enabled.
 - The long GPU submissions (8–17 ms, 27–48 lists) mix compute culling with
   **mesh** and **vertex/pixel** passes. The next profiling step is per-list
   GPU timestamps to split the long submission between those passes; the
