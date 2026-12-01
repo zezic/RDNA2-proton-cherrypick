@@ -356,6 +356,16 @@ impl Now {
         self.binds = Some(binds);
     }
 
+    /// The layout that holds now, without advancing the mouse look or the
+    /// walk/drive switch (for callers that only need the key table).
+    fn current(&mut self) -> Layout {
+        self.look(Instant::now());
+        let Some(binds) = &self.binds else {
+            return Vec::new();
+        };
+        if self.driving { binds.drive.clone() } else { binds.walk.clone() }
+    }
+
     /// The layout that holds, with `down` saying which keys are.
     fn layout(&mut self, now: Instant, down: impl Fn(u8) -> bool) -> Layout {
         self.look(now);
@@ -370,6 +380,11 @@ impl Now {
         self.switch_was_down = pressed;
         if self.driving { binds.drive.clone() } else { binds.walk.clone() }
     }
+}
+
+/// The layout that holds now, without side effects.
+pub(super) fn current_layout() -> Layout {
+    NOW.lock().unwrap_or_else(PoisonError::into_inner).current()
 }
 
 /// The layout that holds now; a press of the switch key, seen here, changes
