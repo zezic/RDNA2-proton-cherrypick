@@ -128,10 +128,10 @@ def stop_game(wait: int = 25) -> None:
         if unit.strip():
             run(f"systemctl --user stop {unit.split()[0]}")
     for _ in range(wait):
-        if run("pgrep -f '[v]ictory.exe run'").returncode != 0:
+        if run("pgrep -f '[v]ictory.*\\.exe run'").returncode != 0:
             break
         time.sleep(1)
-    run("pkill -f '[v]ictory.exe run'")
+    run("pkill -f '[v]ictory.*\\.exe run'")
 
 
 def main() -> int:
