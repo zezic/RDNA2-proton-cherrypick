@@ -3,11 +3,42 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
 use crate::object::This;
+
+static HOST_FIDELITYFX: AtomicBool = AtomicBool::new(false);
+
+/// Enables compatibility behaviour for a successfully loaded host upscaler:
+/// the device then answers the shader-model, wave-lane and 16-bit queries
+/// AMD's upscaler asks of it, which this console device profile otherwise
+/// leaves unimplemented (the title stays on its own upscaler without them).
+pub fn enable_host_fidelityfx() {
+    HOST_FIDELITYFX.store(true, Ordering::Release);
+}
+
+pub(crate) fn host_fidelityfx_enabled() -> bool {
+    HOST_FIDELITYFX.load(Ordering::Acquire)
+}
+
+static UPSCALER_MADE: AtomicBool = AtomicBool::new(false);
+
+/// The title made a FidelityFX upscaler on the host: from now on its
+/// upscales feed frame generation ([`frame_generation_inputs`]), never its
+/// velocity pass (`framegen::velocity`). On Series S the title makes one at
+/// boot, long before its first frame of the world.
+pub fn upscaler_made() {
+    UPSCALER_MADE.store(true, Ordering::Release);
+}
+
+/// Whether the title has made a host FidelityFX upscaler.
+pub(crate) fn title_made_an_upscaler() -> bool {
+    UPSCALER_MADE.load(Ordering::Acquire)
+}
 
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {

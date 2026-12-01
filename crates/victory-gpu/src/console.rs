@@ -26,6 +26,14 @@ impl Console {
         }
     }
 
+    /// Compute units of the GPU (52 on Series X, 20 on Series S).
+    pub const fn compute_units(self) -> u32 {
+        match self {
+            Console::SeriesX => 52,
+            Console::SeriesS => 20,
+        }
+    }
+
     /// The GPU's pipe configuration, which the addresses of the XOR swizzle
     /// modes follow (textures the title's CPU reads or writes in one).
     pub const fn pipes(self) -> victory_formats::texture::Pipes {

@@ -2933,6 +2933,14 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    /// A texture the runtime made (no title side), in `state`.
+    pub(crate) fn own(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+    ) -> std::sync::Arc<HostTexture> {
+        std::sync::Arc::new(HostTexture::new(texture, state))
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }

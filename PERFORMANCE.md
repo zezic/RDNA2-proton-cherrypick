@@ -219,3 +219,48 @@ CP/join/bind-filter switches.
 - The upstream `PedroRBC` branch has only a README change since `322722a`
   (frame-rate table) at the time of writing; `giritsu`'s `d44116d` is the
   source of `keep_in_ram`.
+
+## FSR 3 frame generation (FG3): works through the title's velocity pass
+
+Frame generation now runs on the RX 6800 XT under Proton. Two things were
+needed:
+
+- **Device queries for the host upscaler.** `use_host_dir*` serves the
+  title's FidelityFX with AMD's PC upscaler, but the console device profile
+  answered `CheckFeatureSupport` with `E_NOTIMPL` for shader model 6.6, wave
+  lanes and native 16-bit ops, which the upscaler asks for. With
+  `enable_host_fidelityfx()` those three are answered (shader model clamped
+  at 6.6, lanes = CUs × 64, 16-bit ops on). This alone does **not** make the
+  title pick its FidelityFX upscaler: it still reports `[Built in]`, as
+  `1fb`/v2 on this build does.
+- **The velocity pass gives FG its inputs.** On the Series X profile the
+  title draws the world at the render size and lays it on the output frame
+  itself, so there is no FidelityFX upscale call carrying depth and motion.
+  Ported from VIctory-BigCheese: `crates/victory-gpu/src/framegen/velocity.rs`
+  recognises the title's velocity pass by both shaders
+  (`4adcfeaa24ae6450`, `9ab96b7a002d6ac8`), reads its constants (inverted
+  depth projection, jitter, near/far/fov), its R16G16_FLOAT motion target and
+  its depth target, and feeds those to `ffxConfigure`/`ffxDispatch` at the
+  next present. `draw.rs` records it for fullscreen draws and copies the
+  frame before the HUD draw when that pair (`0602c2384acbb3b2`,
+  `a78d088fa55aa495`) is seen.
+
+The UI itself is **not** part of the swap chain here: the 4K interface plane
+(`crates/victory-loader/src/resolution/ui_plane.rs`) is a separate present
+plane composited after the scene, so the generated frames carry the scene
+only and the HUD stays crisp and un-interpolated.
+
+Launch with `FFX_FG=1 ./tools/play-best.sh` (or
+`FFX_FG=1 ./relaunch-cherrypick.sh`). `VICTORY_FRAMEGEN_AHEAD=1` is the
+default; F7 pauses and resumes. The F3 panel reads **FG3 2X | <base> BASE**
+and the FPS line shows the rate including generated frames (measured: 27.5
+shown against 13.8 base at night outside the stilt house, and 19.1 real /
+~38 shown indoors, where paused was 19.7 — the measured cost of FG is about
+3–5 % of base frame rate).
+
+Known limits: at a base of ~14 fps the generated frames hide judder but do
+not add input responsiveness; the title and simulation still run at the base
+rate. `VICTORY_FIDELITYFX_FRAMEGEN=4` is accepted (it maps to FSR 3 here,
+as FSR 4's generator is RX 9000 only). The `VICTORY_FG_TRACE=1` switch logs
+every unique fullscreen pipeline once, for re-identifying the velocity/HUD
+pairs on another title build.

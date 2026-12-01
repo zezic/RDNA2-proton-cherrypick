@@ -5283,6 +5283,16 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if vertices == 3
+            && instances == 1
+            && self.targets.len() == 1
+            && crate::framegen::velocity::hudless_wanted()
+            && self.pipeline_is(crate::framegen::velocity::HUD_DRAW)
+        {
+            // The frame as it is before the title lays its HUD on it, for
+            // frame generation (the draw moves the target back).
+            crate::framegen::velocity::copy_hudless(list, self.targets[0] as This);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -5309,6 +5319,9 @@ impl State {
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
             }
+            if count == 3 && instances == 1 {
+                self.record_framegen_inputs(list);
+            }
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -5329,6 +5342,74 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// Whether the bound pipeline has both shaders of `pair`.
+    fn pipeline_is(&self, pair: [&str; 2]) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| pair.iter().all(|&hash| p.stages.iter().any(|s| s.shader.hash == hash)))
+    }
+
+    /// At the title's velocity pass: its camera, and where the title makes
+    /// no upscaler, everything frame generation takes from it
+    /// (`framegen::velocity`).
+    fn record_framegen_inputs(&self, list: &HostList) {
+        let velocity = crate::framegen::velocity::active();
+        // `VICTORY_FG_TRACE=1`: every fullscreen pipeline seen once, to find
+        // the title's HUD draw when its shaders differ from the known pair.
+        if velocity && std::env::var("VICTORY_FG_TRACE").is_ok_and(|v| v.trim() == "1") {
+            static LOGGED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
+                std::sync::Mutex::new(None);
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                let key = p.name.clone();
+                let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                let logged = logged.get_or_insert_with(Default::default);
+                if logged.insert(key.clone()) {
+                    let shaders: Vec<&str> =
+                        p.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+                    let targets: Vec<String> = self
+                        .targets
+                        .iter()
+                        .filter_map(|&t| crate::resource::made_copy(t as This))
+                        .map(|t| {
+                            // SAFETY: a live resource.
+                            let d = unsafe { t.texture.GetDesc() };
+                            format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+                        })
+                        .collect();
+                    let viewport = self.viewports.first().map(|v| [v.Width, v.Height]);
+                    tracing::info!(
+                        ?targets,
+                        ?viewport,
+                        state = %p.state,
+                        shaders = ?shaders,
+                        pipeline = %key,
+                        "frame generation: a fullscreen pipeline"
+                    );
+                }
+            }
+        }
+        // The confirmed 1.0.2.1 velocity pass, identified by both shaders.
+        if !velocity || !self.pipeline_is(crate::framegen::velocity::VELOCITY_PASS) {
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return };
+        let Some(handle) = table.checked_add(8 * 4) else { return };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
+        let Some(viewport) = self.viewports.first() else { return };
+        let viewport = [viewport.Width, viewport.Height];
+        if self.depth != 0
+            && let Some(&motion) = self.targets.first()
+        {
+            crate::framegen::velocity::record(
+                list,
+                address,
+                size,
+                viewport,
+                motion as This,
+                self.depth as This,
+            );
+        }
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first

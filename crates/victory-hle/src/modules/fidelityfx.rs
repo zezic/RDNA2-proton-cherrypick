@@ -244,10 +244,10 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `VICTORY_FIDELITYFX_FRAMEGEN=1` asks for the runtime's own frame
-/// generation.
+/// Whether `VICTORY_FIDELITYFX_FRAMEGEN=1` (FSR 3) or `=4` (FSR 4 when the
+/// card has it, FSR 3 elsewhere) asks for the runtime's own frame generation.
 pub fn frame_generation_requested() -> bool {
-    std::env::var("VICTORY_FIDELITYFX_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+    std::env::var("VICTORY_FIDELITYFX_FRAMEGEN").is_ok_and(|v| matches!(v.trim(), "1" | "4"))
 }
 
 /// Frame generation without a 4K FSR profile: the title's upscale is served
@@ -263,7 +263,12 @@ fn serve(dir: &Path, any: bool) -> Result<(), String> {
     let (host, version) = load(dir, any)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    // The upscaler asks the device for shader model 6.6, wave lanes and
+    // 16-bit operations; answer those while it serves, so the title chooses
+    // its FidelityFX path (whose depth and motion vectors frame generation
+    // reads) instead of its own built-in upscaler.
+    victory_gpu::external::enable_host_fidelityfx();
+    tracing::info!(folder = %dir.display(), version, "FidelityFX: the host's upscaler serves the title's");
     Ok(())
 }
 
@@ -504,6 +509,9 @@ extern "C" fn ffxCreateContext(
         unsafe { (host.destroy)(context, memory) };
         return NO_PROVIDER;
     }
+    // The title uses its FidelityFX upscaler: its upscales feed frame
+    // generation, not its velocity pass (`framegen::velocity`).
+    victory_gpu::external::upscaler_made();
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),

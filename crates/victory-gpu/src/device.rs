@@ -268,17 +268,29 @@ extern "system" fn check_feature_support(
     data: *mut c_void,
     size: u32,
 ) -> HRESULT {
+    feature_support(feature, data, size, crate::external::host_fidelityfx_enabled())
+}
+
+fn feature_support(feature: u32, data: *mut c_void, size: u32, host_fidelityfx: bool) -> HRESULT {
     const OPTIONS_QUERY: u32 = 0;
     const ARCHITECTURE: u32 = 1;
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    const SHADER_MODEL: u32 = 7;
+    const OPTIONS1: u32 = 8;
+    const OPTIONS4: u32 = 23;
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
+        // AMD's upscaler asks these of the device; this console profile has
+        // no answer of its own, and the host card can do all three.
+        SHADER_MODEL if host_fidelityfx => 4,
+        OPTIONS1 if host_fidelityfx => 24,
+        OPTIONS4 if host_fidelityfx => 12,
         _ => {
             tracing::warn!(feature, size, "device feature query not implemented");
             return E_NOTIMPL;
@@ -318,6 +330,25 @@ extern "system" fn check_feature_support(
             // Format, sample count, flags in; one quality level out for the
             // counts the hardware has.
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
+            S_OK
+        }
+        SHADER_MODEL => {
+            // SAFETY: checked size and non-null.
+            let q = unsafe { &mut *data.cast::<u32>() };
+            // The highest asked for, up to 6.6 (the AMD upscaler asks).
+            *q = (*q).min(0x66);
+            S_OK
+        }
+        OPTIONS1 => {
+            let lanes = crate::console::current().compute_units() * 64;
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 6]>().write_unaligned([1, 32, 64, lanes, 1, 1]) };
+            S_OK
+        }
+        OPTIONS4 => {
+            // SAFETY: checked size and non-null. Native 16-bit shader
+            // operations.
+            unsafe { data.cast::<[u32; 3]>().write_unaligned([0, 0, 1]) };
             S_OK
         }
         _ => feature_levels(data),
@@ -973,5 +1004,29 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    /// The host upscaler's device queries are answered only while it serves;
+    /// without it the console profile leaves them out, as the title expects.
+    #[test]
+    fn the_host_upscalers_device_queries_need_it_to_serve() {
+        let mut model = 0xc2u32; // 6.2, as a title may ask
+        let query = |feature, data: *mut c_void, size, host| feature_support(feature, data, size, host);
+        let off = query(7, (&raw mut model).cast(), 4, false);
+        assert_eq!(off, E_NOTIMPL);
+        assert_eq!(model, 0xc2);
+        // Asked for 6.6, the answer stays at the highest asked for.
+        let mut model = 0x66u32;
+        assert_eq!(query(7, (&raw mut model).cast(), 4, true), S_OK);
+        assert_eq!(model, 0x66);
+        let mut lanes = [0u32; 6];
+        assert_eq!(query(8, lanes.as_mut_ptr().cast(), 24, true), S_OK);
+        assert_eq!(lanes[0..4], [1, 32, 64, 52 * 64]);
+        let mut half = [0u32; 3];
+        assert_eq!(query(23, half.as_mut_ptr().cast(), 12, true), S_OK);
+        assert_eq!(half, [0, 0, 1]);
+        // Wrong sizes are refused, not written.
+        let mut model = 0xc2u32;
+        assert_eq!(query(7, (&raw mut model).cast(), 8, true), E_INVALIDARG);
     }
 }

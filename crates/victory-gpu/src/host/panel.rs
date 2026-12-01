@@ -623,6 +623,9 @@ impl Counters {
 
 struct Snapshot {
     fps: f64,
+    /// Frames shown per second including frame generation's, when it runs.
+    fg_out_fps: Option<f64>,
+    fg_mode: u8,
     ms: f64,
     low_1pct_fps: f64,
     worst_ms: f64,
@@ -959,8 +962,9 @@ impl GdiSurface {
             COL_BG,
         );
 
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
-        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
+        let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
+        let head = format!("{:5.1} FPS  {:5.1} ms", shown_fps, s.ms);
+        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(shown_fps));
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
         let sizes = |upscaler: &str| {
@@ -972,11 +976,16 @@ impl GdiSurface {
                 format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
             }
         };
+        let fg = match (s.fg_out_fps, s.fg_mode) {
+            (Some(_), mode) => format!("FG{mode} 2X | {:.1} BASE", s.fps),
+            (None, 0) => "FG:OFF".to_owned(),
+            (None, mode) => format!("FG{mode} WAIT | {:.1}", s.fps),
+        };
         let badge = if compact {
-            format!("{} | FG:OFF", sizes(s.upscaler.short))
+            format!("{} | {fg}", sizes(s.upscaler.short))
         } else {
             format!(
-                "VIctory {} | {} | {} | FG:OFF",
+                "VIctory {} | {} | {} | {fg}",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
                 sizes(s.upscaler.name)
@@ -1575,6 +1584,8 @@ pub(super) struct Panel {
     adapter: Option<String>,
     output_size: [u32; 2],
     snapshot: Option<Snapshot>,
+    /// Interpolated frames at the last snapshot, for the shown frame rate.
+    last_fg_generated: u64,
     changed: bool,
     gpu: Option<GpuHud>,
     /// Replaced HUDs and the presents since, released after `RETIRE_AFTER`.
@@ -1601,6 +1612,7 @@ impl Panel {
             adapter: None,
             output_size: [2560, 1440],
             snapshot: None,
+            last_fg_generated: 0,
             changed: false,
             gpu: None,
             retired: Vec::new(),
@@ -1704,9 +1716,16 @@ impl Panel {
             .copied()
             .collect();
         let overlay_us = self.cost.as_secs_f64() * 1e6 / frames;
+        let (fg_mode, fg_total) = crate::framegen::hud_status();
+        let fg_delta = fg_total.saturating_sub(self.last_fg_generated);
+        self.last_fg_generated = fg_total;
+        let fg_out_fps =
+            (fg_mode != 0 && fg_delta > 0).then(|| (frames + fg_delta as f64) / secs);
 
         self.snapshot = Some(Snapshot {
             fps,
+            fg_out_fps,
+            fg_mode,
             ms,
             low_1pct_fps,
             worst_ms: self.worst.max(ms),
@@ -1932,6 +1951,8 @@ mod tests {
             .collect();
         Snapshot {
             fps: if stress { 9.4 } else { 7.8 },
+            fg_out_fps: None,
+            fg_mode: 0,
             ms: if stress { 106.7 } else { 128.4 },
             low_1pct_fps: if stress { 4.1 } else { 8.3 },
             worst_ms: if stress { 1250.3 } else { 238.5 },

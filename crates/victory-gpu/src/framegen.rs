@@ -23,7 +23,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -34,6 +34,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
+
+pub(crate) mod velocity;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
@@ -499,6 +501,19 @@ struct Generator {
     error: AtomicU32,
 }
 
+/// Total interpolated frames generated across presenters (for the HUD).
+static TOTAL_GENERATED: AtomicU64 = AtomicU64::new(0);
+/// Currently armed frame-generation mode: `0` off/disarmed, `3` FG 3.x.
+static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Live frame-generation status for the HUD: `(armed_mode, total_generated)`.
+pub(crate) fn hud_status() -> (u8, u64) {
+    (
+        ACTIVE_MODE.load(Ordering::Relaxed),
+        TOTAL_GENERATED.load(Ordering::Relaxed),
+    )
+}
+
 /// F7 pauses frame generation and starts it again. The proxy swap chain
 /// stays, so a paused present is an ordinary one (as with no upscaled frame).
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -557,6 +572,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // the generated-frame count in it.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        TOTAL_GENERATED.fetch_add(u64::from(count), Ordering::Relaxed);
     } else {
         g.error.store(code, Ordering::Relaxed);
     }
@@ -648,16 +664,26 @@ impl Presentation {
             return;
         }
         if let Some(g) = &self.generator {
-            let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
+            let code = g.context.configure(&mut self.config(chain, false, [0; 2], None));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
             }
         }
         let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         self.armed = false;
+        ACTIVE_MODE.store(0, Ordering::Relaxed);
     }
 
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
+    /// The configuration for the coming present: generating or not, with
+    /// the HUD-less colour `hudless` (in the compute read state when the
+    /// Present reads it) or none.
+    fn config(
+        &self,
+        chain: &IDXGISwapChain3,
+        armed: bool,
+        display: [u32; 2],
+        hudless: Option<&HostTexture>,
+    ) -> Configure {
         let generator = self.generator.as_deref().filter(|_| armed);
         Configure {
             header: header(CONFIGURE),
@@ -668,7 +694,14 @@ impl Presentation {
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
-            hudless: Resource { resource: null_mut(), description: [0; 8], state: 0 },
+            hudless: hudless.map_or(
+                Resource { resource: null_mut(), description: [0; 8], state: 0 },
+                |h| Resource {
+                    resource: h.texture.as_raw(),
+                    description: velocity::hudless_description(h),
+                    state: FFX_COMPUTE_READ,
+                },
+            ),
             flags: 0,
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
@@ -690,18 +723,32 @@ impl Presentation {
     ) -> bool {
         poll_key();
         self.presents += 1;
-        if self.presents == 600 && !EVER.load(Ordering::Relaxed) {
+        if self.presents == 600 && !EVER.load(Ordering::Relaxed) && !velocity::seen() {
             tracing::warn!(
-                "FidelityFX frame generation: 600 presents and no FidelityFX upscale from the title; nothing to generate from"
+                "FidelityFX frame generation: 600 presents and neither a FidelityFX upscale nor the velocity pass from the title; nothing to generate from"
             );
         }
         if paused() {
             take_inputs();
+            velocity::take();
+            velocity::take_hudless();
             self.disable(chain);
             return false;
         }
+        // An upscale's inputs when the title makes one (Series S), else the
+        // velocity pass's (Series X, which lays the world on the frame
+        // itself), with the frame before its HUD draw.
+        let (input, hudless, velocity_pass) = match take_inputs() {
+            Some(input) => (Some(input), None, false),
+            None => (velocity::take(), velocity::take_hudless(), true),
+        };
+        // A HUD-less colour is the frame shown, at its size.
+        let hudless = hudless.filter(|h| {
+            let d = velocity::hudless_description(h);
+            [d[2], d[3]] == display
+        });
         let Some(input) =
-            take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
+            input.filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
         else {
             self.disable(chain);
             return false;
@@ -712,7 +759,7 @@ impl Presentation {
             self.renew(chain, device, key);
         }
         let Some(g) = &self.generator else { return false };
-        let code = g.context.configure(&mut self.config(chain, true, display));
+        let code = g.context.configure(&mut self.config(chain, true, display, hudless.as_deref()));
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
             self.disable(chain);
@@ -722,6 +769,11 @@ impl Presentation {
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+        if let Some(hudless) = &hudless {
+            // The Present reads it, after this list.
+            read(list, hudless, velocity::hudless_description(hudless), &mut barriers);
+            list.keep(&hudless.texture);
+        }
         if !barriers.is_empty() {
             // SAFETY: an open list and textures the inputs hold.
             unsafe { list.list.ResourceBarrier(&barriers) };
@@ -757,9 +809,17 @@ impl Presentation {
         self.last_frame = frame;
         self.next_id += 1;
         self.continuous += u64::from(!reset);
+        ACTIVE_MODE.store(3, Ordering::Relaxed);
         if self.next_id == 1 {
             let screen = display;
-            tracing::info!(frame, render = ?input.frame.render, ?screen, "FidelityFX frame generation: first upscaled frame's depth and motion given to it");
+            let from = if velocity_pass { "the velocity pass's" } else { "the upscale's" };
+            tracing::info!(
+                frame,
+                render = ?input.frame.render,
+                ?screen,
+                hudless = hudless.is_some(),
+                "FidelityFX frame generation: first frame's depth and motion given to it, {from}"
+            );
         }
         true
     }
