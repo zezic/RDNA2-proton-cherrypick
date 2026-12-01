@@ -199,6 +199,12 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 host.device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        // Uploads ahead are first frames of textures the lists
+                        // are about to name: a copy queue at normal priority
+                        // behind a busy graphics queue took up to 70 ms
+                        // (`timeline-cut.66`), and a list waited on it. High
+                        // lets the card run these small copies first.
+                        Priority: 100,
                         ..Default::default()
                     })
                     .ok()?

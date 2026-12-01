@@ -346,21 +346,84 @@ pub(super) fn touched(at: usize) {
     strike(&paged, index);
 }
 
+/// Quiet period (in 200 ms ticks) applied when the host reads non-WC pages
+/// (such as streamed textures), long enough to span `AUDIT_FRAMES` without
+/// permanently locking pages that are later reused for GPU-only buffers.
+const HOST_READ_QUIET: u8 = 100;
+
+/// Notes that the host read `[at, at + len)`; `keep_ram`: the pages read
+/// are not moved again for [`HOST_READ_QUIET`] ticks. A texture detile reads
+/// its pages a frame or two before the card samples them: moving them while
+/// the host reads made the copy wait on the kernel, and moving them up again
+/// made the card wait on the copy (giritsu/VIctory-xmem d44116d).
+fn mark_host_read(at: usize, len: usize, keep_ram: bool) {
+    if len == 0 || at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let first = at >> 16;
+    let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
+    let pools = POOLS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached: Option<(usize, &Arc<Paged>)> = None;
+    for page in first..=last {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        let paged = match cached {
+            Some((cid, p)) if cid == id => p,
+            _ => {
+                let Some(p) = pools.get(id).and_then(Option::as_ref) else {
+                    continue;
+                };
+                cached = Some((id, p));
+                p
+            }
+        };
+        if index >= paged.pages() || paged.combined.load(Ordering::Relaxed) {
+            continue;
+        }
+        let flags = paged.flags[index].load(Ordering::Relaxed);
+        if flags & ON_CARD != 0 {
+            if flags & TOUCHED == 0 {
+                paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+            }
+            continue;
+        }
+        if !keep_ram {
+            continue;
+        }
+        if flags & STRIKES == 0 {
+            let mut demoted = false;
+            let _ = paged.flags[index].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |f| {
+                if f & ON_CARD != 0 {
+                    demoted = true;
+                    (f & TOUCHED == 0).then_some(f | TOUCHED)
+                } else if f & STRIKES == 0 {
+                    Some((f & !RETIRED) | (1 << 4))
+                } else {
+                    None
+                }
+            });
+            if demoted {
+                continue;
+            }
+        }
+        if paged.quiet[index].load(Ordering::Relaxed) < HOST_READ_QUIET {
+            paged.quiet[index].store(HOST_READ_QUIET, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) fn read_through(at: usize, len: usize) {
-    if len < READ || !ACTIVE.load(Ordering::Relaxed) {
+    if len < 64 {
         return;
     }
-    let Some((id, index)) = forward(at >> 16) else {
-        return;
-    };
-    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
-        return;
-    };
-    if !paged.combined.load(Ordering::Relaxed)
-        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
-    {
-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
-    }
+    mark_host_read(at, len, len >= READ);
+}
+
+/// The host is about to read `[at, at + len)` of a streamed texture: keep
+/// its pages in RAM for a while (see [`mark_host_read`]).
+pub(crate) fn keep_in_ram(at: usize, len: usize) {
+    mark_host_read(at, len, true);
 }
 
 pub(crate) fn watched(at: usize) -> bool {

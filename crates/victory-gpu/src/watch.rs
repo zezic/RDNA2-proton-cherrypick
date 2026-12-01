@@ -1372,6 +1372,28 @@ impl Bits {
         })
     }
 
+    /// Clears every bit of `[first, last)`, a whole word at a time. A big
+    /// title mapping (hundreds of MB, in one run of pages) used to take a
+    /// block at a time here, with the guards lock held: a write fault of the
+    /// title waited 30 ms behind one (`timeline.210`, "a fault looked at").
+    fn clear_range(&self, first: usize, last: usize) {
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64).max(first);
+        let mut word = first / 64;
+        let end = last.div_ceil(64);
+        while word < end {
+            if let Some(piece) = self.piece(word) {
+                let mask = in_word(word * 64, first, last);
+                let bits = &piece[word % Bits::WORDS];
+                if mask == u64::MAX {
+                    bits.store(0, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    bits.fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            word += 1;
+        }
+    }
+
     /// Those set of `[first, last)`, in order (`last` at most the address
     /// space's end).
     fn set_in(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
@@ -1861,6 +1883,11 @@ impl Blocks {
         for block in blocks {
             self.insert(block);
         }
+    }
+
+    /// Clears every block of `[first, last)` (see [`Bits::clear_range`]).
+    fn clear_range(&self, first: usize, last: usize) {
+        self.0.clear_range(first, last);
     }
 
     /// Those of `range`, in order.
@@ -2622,13 +2649,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         open(&g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
+            g.absent.clear_range(first, last);
+            g.held.clear_range(first, last);
+            PUBLISHED.clear_range(first, last);
             g.kernel.push((first, last));
         }
     }
@@ -2834,16 +2857,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
             _ => g.changing.push((first, last)),
         }
     }
-    let blocks: Vec<usize> = g
-        .protected
-        .range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK))
-        .collect();
-    for block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        PUBLISHED.clear(block);
-        PROTECTED.clear(block);
-    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    g.protected.clear_range(first, last);
+    g.clean.clear_range(first, last);
+    PUBLISHED.clear_range(first, last);
+    PROTECTED.clear_range(first, last);
 }
 
 /// The title is about to free or decommit memory of its own,
@@ -2877,16 +2895,13 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if noted >= end {
         return;
     }
-    let absent: Vec<usize> = g.absent.range(first..end).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
-        }
-    }
-    let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
+    g.absent.clear_range(first, end);
+    g.held.clear_range(first, end);
+    PUBLISHED.clear_range(first, end);
+    if !g.foreign.is_empty() {
+        let mut after = g.foreign.split_off(&end);
+        let _ = g.foreign.split_off(&first);
+        g.foreign.append(&mut after);
     }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
@@ -2918,10 +2933,7 @@ fn forget_views(first: usize, last: usize) {
     if !VIEWS.any(first, last) {
         return;
     }
-    let set: Vec<usize> = VIEWS.set_in(first, last).collect();
-    for block in set {
-        VIEWS.clear(block);
-    }
+    VIEWS.clear_range(first, last);
 }
 
 /// Tells what keeps track of what title memory shows; the guards, with no
@@ -2935,21 +2947,19 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if first < last {
+        // A run of mapped pages can cover hundreds of MB; clearing these a
+        // block at a time held the guards lock for tens of ms.
+        g.absent.clear_range(first, last);
+        g.held.clear_range(first, last);
+        PUBLISHED.clear_range(first, last);
+        g.aliased.clear_range(first, last);
+        if !g.foreign.is_empty() {
+            let mut after = g.foreign.split_off(&last);
+            let _ = g.foreign.split_off(&first);
+            g.foreign.append(&mut after);
         }
-    }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
-    }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
-    for block in aliased {
-        g.aliased.remove(block);
     }
     g
 }
@@ -4785,6 +4795,18 @@ mod many_askers_tests {
         assert!(BITS.all(300, 700) && !BITS.all(299, 700) && !BITS.all(300, 701));
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
+        // Whole words and the partial words at both ends.
+        BITS.clear_range(320, 680);
+        assert!(!BITS.all(300, 700) && BITS.all(300, 320) && BITS.all(680, 700));
+        assert!(!BITS.all(319, 321) && !BITS.all(679, 681));
+        for b in 800..900 {
+            BITS.set(b);
+        }
+        BITS.clear_range(830, 870);
+        assert!(BITS.all(800, 830) && BITS.all(870, 900));
+        assert!(!BITS.all(829, 831) && !BITS.all(869, 871) && !BITS.all(830, 870));
+        BITS.clear_range(0, 1 << 20);
+        assert!(!BITS.all(0, 1 << 20) && !BITS.all(0, 1));
         assert!(
             !BITS.all(1 << 40, (1 << 40) + 1),
             "outside the address space"
