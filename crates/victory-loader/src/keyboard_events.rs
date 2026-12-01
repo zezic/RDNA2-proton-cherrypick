@@ -339,11 +339,14 @@ fn watch_menus(base: usize) {
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
         let map = menu && (action_active(map_move) || action_active(map_acc));
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
-        let wheel = !menu
-            && (action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
-                || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-                || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
-                || wheel_hold_active(now));
+        // A loadout pie can be opened from the Map screen too (the first
+        // mission's "hold LB to open your loadout"): the map is `menu`, so
+        // the old `!menu` gate left IN_WHEEL false and the mouse drove the
+        // map cursor instead of the pie's right stick.
+        let wheel = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
+            || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
+            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
+            || wheel_hold_active(now);
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
@@ -827,15 +830,21 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 if let (Some(&(_, v)), [(_, true, value)]) = (signs.iter().find(|(a, _)| *a == id), &mut sources[..]) {
                     *value = v;
                 }
-                if !in_menu {
-                    if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
-                        IN_WHEEL.store(true, Ordering::Relaxed);
-                    } else if id == VEH_RADIO_ACTION && in_veh {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some((key, std::time::Instant::now(), std::time::Duration::from_millis(160)));
-                    }
+                // The loadout pie is opened from the Map screen too; allow
+                // the Tab wheel-open action while `in_menu`, but keep the
+                // emote/item wheels and the radio wheel to play.
+                let opens_wheel = matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL);
+                if (opens_wheel && (!in_menu || id == OPEN_WHEEL_ACTION))
+                    || (id == VEH_RADIO_ACTION && !in_menu && in_veh)
+                {
+                    let delay = if id == VEH_RADIO_ACTION {
+                        std::time::Duration::from_millis(160)
+                    } else {
+                        std::time::Duration::ZERO
+                    };
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), delay));
+                    IN_WHEEL.store(true, Ordering::Relaxed);
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
