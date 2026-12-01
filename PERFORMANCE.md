@@ -85,10 +85,14 @@ submission switches below:
 | build | mean fps | hitches > 80 ms | hitches > 100 ms | worst frame |
 |---|---:|---:|---:|---:|
 | original, 0.85 | 26.3 | 14 | 8 | 254 ms |
-| new + CP/join/bind filter, 0.85 | 25.7 | 7 | 1 | 110 ms |
+| new + CP/join/bind filter, 0.85 (run 1) | 25.7 | 7 | 1 | 110 ms |
+| new + CP/join/bind filter, 0.85 (run 2) | 26.0 | 5 | 1 | 104 ms |
+| new + CP/join/bind filter, 0.5 (run 3) | 30.3 | 5 | 0 | 96 ms |
 
-The draw count moves from run to run as the boat drifts (4.4k vs 5.3k), so
+The draw count moves from run to run as the boat drifts (4.4k to 5.2k), so
 the mean fps is not directly comparable; the stall counts are the point.
+The first 10 s of the drive at 0.5 was 34.4/32.8 fps against 29.4/28.5 at
+0.85, with similar draw counts.
 
 ## Recommended launch settings for this machine
 
