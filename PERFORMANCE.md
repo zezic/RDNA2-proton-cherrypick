@@ -178,6 +178,25 @@ against 26.0 for the same build without them, with 2 stalls >80 ms against 5,
 `VICTORY_BORROW_RECORDING=1` and `VICTORY_BVH_EAGER=1` in addition to the
 CP/join/bind-filter switches.
 
+## Deep profiling on `optimizations-deep`
+
+- **`VICTORY_HOIST_LOADS=1` is a small win.** It changes the shader
+  translation key, so the first run rebuilt 91,487 pipelines (the old cache
+  is untouched; the hoist cache is 5.7 GB). With it warm, the cutscene was
+  33.2 fps against 32.7, the 0–2k-draw shots 39.5 against 38.2, and the
+  heavy shots unchanged. It is enabled in `run.conf`; a fresh install pays
+  the one-time rebuild.
+- **Card room is not the lever.** `VICTORY_CARD_TITLE_MB=8000` alone was
+  neutral (32.0 vs 32.7 fps); adding `VICTORY_PAGES_SEEN=1` was worse (28.5
+  fps, 29 stalls >80 ms). Neither is enabled.
+- **Hardware RT is worse here** (`VICTORY_BVH_HARDWARE=1`: 29.7 vs 32.7
+  fps). `VICTORY_THIN_URGENT=0` was neutral. Series S/FidelityFX was worse
+  (24.4 fps).
+- The long GPU submissions (8–17 ms, 27–48 lists) mix compute culling with
+  **mesh** and **vertex/pixel** passes. The next profiling step is per-list
+  GPU timestamps to split the long submission between those passes; the
+  current runtime has only per-submission timestamps.
+
 ## Still open
 
 - 60 fps at 1080p on this title with this card was not reached. It is bounded
