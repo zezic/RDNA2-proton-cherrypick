@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Reproducible headless run of the title, for measuring frame times.
+
+The game is launched on the Sway headless output (no Punktfunk client is
+needed), the account picker and the main menu are walked with synthetic X11
+keys, and either the scripted intro cutscene or the first driving stretch is
+recorded from the runtime's own ``VICTORY_FRAMETIME_DUMP`` CSV.
+
+Examples::
+
+    ./tools/bench-headless.py --tag baseline --scale 0.85 --drive --dur 45
+    ./tools/bench-headless.py --tag cut --cutscene --dur 40
+    ./tools/bench-headless.py --tag tuned --drive --dur 45 \
+        --extra 'VICTORY_CP_SHARE_ROOTS=1 VICTORY_CP_JOIN_SUBMITS=1'
+    ./tools/bench-headless.py --tag built --exe ../target/x86_64-pc-windows-msvc/release/victory.exe --drive
+
+Requires: Sway with Xwayland (the usual headless session), ImageMagick's
+``grim``, X11 and XTest development files (``X11/extensions/XTest.h``,
+``libXtst``).  ``tools/xtest.c`` is compiled beside this script on first use.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCAL = ROOT / "local"
+OUT = LOCAL / "benchmarks"
+XTEST_SRC = Path(__file__).resolve().parent / "xtest.c"
+
+
+def first_line(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def environment() -> dict:
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    if "SWAYSOCK" not in env:
+        socks = sorted(
+            Path(env["XDG_RUNTIME_DIR"]).glob("sway-ipc.*.sock"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if socks:
+            env["SWAYSOCK"] = str(socks[0])
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if "DISPLAY" not in env:
+        env["DISPLAY"] = first_line(Path.home() / ".local/share/victory/headless.display") or ":0"
+    return env
+
+
+ENV = environment()
+
+
+def run(cmd: str, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=True, env=ENV, capture_output=True, text=True, **kw)
+
+
+def xtest_path() -> Path:
+    OUT.mkdir(parents=True, exist_ok=True)
+    exe = OUT / "xtest"
+    if not exe.exists() or XTEST_SRC.stat().st_mtime > exe.stat().st_mtime:
+        built = run(f"cc -O2 -o {exe} {XTEST_SRC} -lX11 -lXtst")
+        if built.returncode != 0:
+            sys.exit(f"cannot build {XTEST_SRC}:\n{built.stderr}")
+    return exe
+
+
+def xtest(*args: str) -> None:
+    run(" ".join([str(xtest_path()), *args]))
+
+
+def shot(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run(f"grim -o {ENV.get('BENCH_OUTPUT', 'HEADLESS-1')} {path}")
+    return path
+
+
+def minimap(path: Path) -> bool:
+    """Whether the lower-left corner shows the in-game minimap."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        im = np.asarray(Image.open(path).convert("RGB")).astype(float)
+    except OSError:
+        return False
+    crop = im[900:1040, 30:335]
+    mean = crop.mean(axis=(0, 1))
+    # Map water: blue dominant, clearly brighter in blue than red.
+    return bool(mean[2] > 105 and mean[2] - mean[0] > 40 and mean[2] > mean[1])
+
+
+def last_stats(log: Path) -> dict:
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 4_000_000))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return {}
+    rows = [line for line in data.splitlines() if "stats: frame fps=" in line]
+    if not rows:
+        return {}
+    out: dict[str, float] = {}
+    for key, value in re.findall(r"(\w+)=([0-9.]+)", rows[-1]):
+        try:
+            out[key] = float(value)
+        except ValueError:
+            pass
+    return out
+
+
+def stop_game(wait: int = 25) -> None:
+    for unit in run("systemctl --user list-units 'um-*' --all --no-legend").stdout.split("\n"):
+        if unit.strip():
+            run(f"systemctl --user stop {unit.split()[0]}")
+    for _ in range(wait):
+        if run("pgrep -f '[v]ictory.exe run'").returncode != 0:
+            break
+        time.sleep(1)
+    run("pkill -f '[v]ictory.exe run'")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tag", required=True, help="name of this run's files")
+    ap.add_argument("--scale", default="0.85", help="render scale (0.5 to 1.0)")
+    ap.add_argument("--dur", type=int, default=40, help="seconds to record")
+    ap.add_argument("--settle", type=int, default=5, help="seconds after the scene begins")
+    ap.add_argument("--drive", action="store_true", help="hold the accelerator while recording")
+    ap.add_argument("--pulse", action="store_true", help="alternate the accelerator on/off")
+    ap.add_argument("--cutscene", action="store_true", help="record the scripted intro cutscene")
+    ap.add_argument("--extra", default="", help="more VAR=value arguments")
+    ap.add_argument("--exe", default="", help="victory.exe to run (default: the built one)")
+    ap.add_argument("--wait-gameplay", type=int, default=360)
+    ap.add_argument("--no-stop", action="store_true")
+    args = ap.parse_args()
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    log = OUT / f"{args.tag}.log"
+    csv = LOCAL / "cache" / "frametime.csv"
+    if csv.exists():
+        csv.unlink()
+    if not args.no_stop:
+        stop_game()
+
+    env = dict(ENV)
+    if args.exe:
+        env["EXE"] = str(Path(args.exe).resolve())
+    cmd = (
+        f"cd {ROOT} && ./run.sh play VICTORY_ONE_PAD=1 VICTORY_FULLSCREEN=1 "
+        f"VICTORY_FULLSCREEN_RES=1920x1080 VICTORY_OUTPUT=1920x1080 "
+        f"VICTORY_RENDER_SCALE={args.scale} VICTORY_FRAMETIME_DUMP=1 "
+        f"VICTORY_DEBUG_HUD=1 {args.extra} > {log} 2>&1"
+    )
+    print(f"launch: tag={args.tag} scale={args.scale} exe={env.get('EXE', 'built')}", flush=True)
+    proc = subprocess.Popen(["bash", "-lc", cmd], env=env, start_new_session=True)
+
+    t0 = time.time()
+    # 1. The title reaches its account picker or menu at 100 fps and few draws.
+    while time.time() - t0 < 180:
+        s = last_stats(log)
+        if s.get("fps", 0) > 90 and 8 <= s.get("draws", 999) < 50:
+            break
+        time.sleep(2)
+    time.sleep(4)
+    xtest("key", "Down", "80", "sleep", "200", "key", "Return", "80")
+    time.sleep(25)
+    xtest("key", "Return", "80")
+    time.sleep(6)
+
+    # 2. Wait for the cutscene or the first heavy scene.
+    cut = None
+    while time.time() - t0 < args.wait_gameplay:
+        if last_stats(log).get("draws", 0) > 300:
+            cut = time.time()
+            break
+        time.sleep(3)
+    if not cut:
+        shot(OUT / f"{args.tag}-fail.png")
+        print("no cutscene or game after", args.wait_gameplay, "s", flush=True)
+        return 2
+
+    if args.cutscene:
+        print("recording the intro cutscene", flush=True)
+    else:
+        # Hold Enter in bursts to skip the intro cutscene, until the minimap.
+        print("skipping the cutscene", flush=True)
+        for i in range(30):
+            if minimap(shot(OUT / f"{args.tag}-s{i}.png")):
+                break
+            xtest("keydown", "Return", "sleep", "1800", "keyup", "Return")
+            time.sleep(4)
+        else:
+            shot(OUT / f"{args.tag}-fail.png")
+            print("the minimap was never seen", flush=True)
+            return 2
+
+    shot(OUT / f"{args.tag}-play0.png")
+    time.sleep(args.settle)
+    start_ms = int(time.time() * 1000)
+    (OUT / f"{args.tag}.start").write_text(str(start_ms))
+
+    moving = False
+    if args.drive:
+        xtest("keydown", "w")
+        moving = True
+    end = time.time() + args.dur
+    i = 0
+    while time.time() < end:
+        time.sleep(5)
+        i += 1
+        if args.pulse:
+            moving = not moving
+            xtest("keydown" if moving else "keyup", "w")
+        shot(OUT / f"{args.tag}-p{i}.png")
+        s = last_stats(log)
+        print(
+            f"  {args.tag} t={int(time.time() - t0)}s "
+            f"fps={s.get('fps', 0):.1f} draws={s.get('draws', 0):.0f}",
+            flush=True,
+        )
+    if moving:
+        xtest("keyup", "w")
+    shot(OUT / f"{args.tag}-end.png")
+
+    if csv.exists():
+        dest = OUT / f"{args.tag}-frametime.csv"
+        shutil.copyfile(csv, dest)
+        print(f"csv -> {dest}", flush=True)
+    else:
+        print("no frametime csv: was VICTORY_FRAMETIME_DUMP=1 passed?", flush=True)
+    if proc.poll() is None:
+        print(f"game still running (pid {proc.pid}); stop it when done", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
