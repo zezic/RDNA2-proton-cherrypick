@@ -3,6 +3,7 @@
 #
 #   ./tools/play-best.sh                 # 0.85 scale, 1920x1080
 #   RENDER_SCALE=0.67 ./tools/play-best.sh
+#   FFX_FG=1 ./tools/play-best.sh        # + FSR 3 frame generation (F7 pauses)
 #   ./tools/play-best.sh VICTORY_DEBUG_HUD=1
 #
 # It is the normal `run.sh play` plus:
@@ -10,6 +11,12 @@
 #   - host lists borrowed while recording (memory),
 #   - BVH pages placed eagerly (RT),
 #   - loop-invariant loads hoisted in the translated shaders.
+#
+# `FFX_FG=1` (in the environment) also turns on FSR 3 frame generation: the
+# runtime's generator reads the title's velocity pass and shows about twice
+# the base rate (the F3 panel reads FG3 2X). It stays off by default because
+# it costs a few percent of base rate and adds a frame of latency; F7 pauses
+# and resumes it in game.
 #
 # VICTORY_HOIST_LOADS changes the shader cache key. On a fresh local/cache
 # the first run rebuilds the pipelines (91k here, several minutes). Run
