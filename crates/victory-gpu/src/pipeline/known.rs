@@ -123,6 +123,21 @@ pub fn preparing() -> bool {
 /// fewest it must have made by then (fewer: it is still starting).
 const PREPARE_QUIET: std::time::Duration = std::time::Duration::from_secs(20);
 const PREPARE_FEWEST: u64 = 10_000;
+
+/// [`PREPARE_QUIET`], overridable (`VICTORY_PREPARE_QUIET=<seconds>`, 5 to
+/// 900). The default ends a preparing run at the first menu; a first play
+/// also creates pipelines only in the world (issue #65: 1,822 of them), so a
+/// prepare that walks into gameplay wants to wait longer than the menu's
+/// quiet gap.
+fn prepare_quiet() -> std::time::Duration {
+    static QUIET: OnceLock<std::time::Duration> = OnceLock::new();
+    *QUIET.get_or_init(|| {
+        std::env::var("VICTORY_PREPARE_QUIET")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(PREPARE_QUIET, |s| std::time::Duration::from_secs(s.clamp(5, 900)))
+    })
+}
 /// The longest a preparing run may take; it ends then with what it has.
 const PREPARE_LONGEST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
@@ -139,7 +154,7 @@ fn prepare_watch() {
                 if now != seen {
                     (seen, since) = (now, std::time::Instant::now());
                 }
-                let quiet = since.elapsed() >= PREPARE_QUIET && seen >= PREPARE_FEWEST;
+                let quiet = since.elapsed() >= prepare_quiet() && seen >= PREPARE_FEWEST;
                 let late = began.elapsed() >= PREPARE_LONGEST;
                 if quiet || late {
                     flush();
