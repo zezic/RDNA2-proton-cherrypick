@@ -334,6 +334,15 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// `VICTORY_LOG_SUBMITS=1`: a line per submission sent ahead, with the
+/// pipelines its lists bound. The timeline names each submission by the same
+/// number and gives its time on the card; together they show which pass
+/// takes the frame (profiling only; the line is long).
+fn log_submits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOG_SUBMITS").is_some_and(|v| v == "1"))
+}
+
 /// Whether the PC's memory shared with the card is over 80 % of its budget
 /// (asked at most every 100 ms): see [`HostList::worn`].
 pub(crate) fn shared_memory_pressed() -> bool {
@@ -4411,6 +4420,33 @@ impl Host {
             preludes_sent(pooled, *submitted, unsafe {
                 self.fence.GetCompletedValue()
             });
+            if log_submits() {
+                let pipelines: std::collections::BTreeSet<String> = runs
+                    .iter()
+                    .flat_map(|l| {
+                        l.pipelines
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    })
+                    .collect();
+                let text = format!("{pipelines:?}");
+                // The set is sorted: compute hashes first, the graphics
+                // (vertex/pixel/mesh) pipelines last. Keep the tail, which is
+                // the one that tells the main pass from a culling one.
+                let text: String = if text.len() > 1200 {
+                    text.chars().skip(text.chars().count().saturating_sub(1200)).collect()
+                } else {
+                    text
+                };
+                tracing::info!(
+                    target: "submit",
+                    submission = *submitted,
+                    lists = runs.len(),
+                    pipelines = text,
+                    "submission sent"
+                );
+            }
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!(
@@ -4495,7 +4531,12 @@ impl Host {
             text.chars().take(1200).collect()
         });
         // The host resets a device whose submission runs for about 2 s.
-        if gpu > std::time::Duration::from_millis(250) {
+        // `VICTORY_SLOW_SUBMIT_MS` lowers the line for profiling (default 250).
+        let slow_ms = std::env::var("VICTORY_SLOW_SUBMIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(250);
+        if gpu > std::time::Duration::from_millis(slow_ms) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
                 .flat_map(|l| {
