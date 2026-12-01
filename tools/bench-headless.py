@@ -143,6 +143,8 @@ def main() -> int:
     ap.add_argument("--drive", action="store_true", help="hold the accelerator while recording")
     ap.add_argument("--pulse", action="store_true", help="alternate the accelerator on/off")
     ap.add_argument("--cutscene", action="store_true", help="record the scripted intro cutscene")
+    ap.add_argument("--prepare", action="store_true", help="record all title pipelines through the world, then exit")
+    ap.add_argument("--prepare-quiet", type=int, default=120, help="seconds of no new pipelines before a prepare run ends")
     ap.add_argument("--extra", default="", help="more VAR=value arguments")
     ap.add_argument("--exe", default="", help="victory.exe to run (default: the built one)")
     ap.add_argument("--wait-gameplay", type=int, default=360)
@@ -160,11 +162,14 @@ def main() -> int:
     env = dict(ENV)
     if args.exe:
         env["EXE"] = str(Path(args.exe).resolve())
+    extra = args.extra
+    if args.prepare:
+        extra += f" VICTORY_PREPARE=1 VICTORY_PREPARE_QUIET={args.prepare_quiet}"
     cmd = (
         f"cd {ROOT} && ./run.sh play VICTORY_ONE_PAD=1 VICTORY_FULLSCREEN=1 "
         f"VICTORY_FULLSCREEN_RES=1920x1080 VICTORY_OUTPUT=1920x1080 "
         f"VICTORY_RENDER_SCALE={args.scale} VICTORY_FRAMETIME_DUMP=1 "
-        f"VICTORY_DEBUG_HUD=1 {args.extra} > {log} 2>&1"
+        f"VICTORY_DEBUG_HUD=1 {extra} > {log} 2>&1"
     )
     print(f"launch: tag={args.tag} scale={args.scale} exe={env.get('EXE', 'built')}", flush=True)
     proc = subprocess.Popen(["bash", "-lc", cmd], env=env, start_new_session=True)
@@ -208,6 +213,20 @@ def main() -> int:
             shot(OUT / f"{args.tag}-fail.png")
             print("the minimap was never seen", flush=True)
             return 2
+
+    if args.prepare:
+        print("preparing: playing to create the title's pipelines", flush=True)
+        xtest("keydown", "w")
+        time.sleep(max(120, args.dur))
+        xtest("keyup", "w")
+        print("waiting for the prepare run to end...", flush=True)
+        try:
+            proc.wait(timeout=args.prepare_quiet + 300)
+        except subprocess.TimeoutExpired:
+            print("the prepare run did not end; stopping it", flush=True)
+            stop_game()
+        print("prepare run ended; warm the cache before the next play", flush=True)
+        return 0
 
     shot(OUT / f"{args.tag}-play0.png")
     time.sleep(args.settle)

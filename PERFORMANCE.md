@@ -31,6 +31,21 @@ The script expects the usual headless Sway session (`SWAYSOCK` is autodetected),
 `local/cache/frametime.csv` is the runtime dump; the per-second `frame_ms_max`
 column is the frame that stalled in that second.
 
+### First install: capture the pipelines the title only creates in the world
+
+Issue #65: a fresh cache prepares 2,743 of the title's 94,215 pipelines; the
+other 1,822 it uses are made at first use, behind nearly all first-play
+hitches. The prepare mode now waits through the menu and into gameplay
+(`VICTORY_PREPARE_QUIET`), so those pipelines are recorded too:
+
+```sh
+./tools/bench-headless.py --tag prepare --prepare --dur 120
+./run.sh play ...          # warm --used makes the recorded ones before the game opens
+```
+
+On a fresh cache this created **95,006** pipelines; the next play loaded
+**94,206 known pipelines and logged 0 first-use misses**.
+
 ## What limits the title
 
 - **The card, not the CPU, in steady gameplay.** A diagnostics timeline of the
