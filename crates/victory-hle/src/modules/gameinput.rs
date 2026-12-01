@@ -717,7 +717,7 @@ impl State {
             self.map_cursor.clear();
             (0.0, 0.0)
         };
-        let wheel_pos = if *NATIVE && !in_menu && in_wheel {
+        let wheel_pos = if *NATIVE && in_wheel {
             self.wheel_stick.step(mouse.raw, binds::mouse_options().sensitivity)
         } else {
             self.wheel_stick.clear();
@@ -745,7 +745,12 @@ impl State {
                 (keys.clone(), mouse)
             };
         let to_menu = |mut p: PadState| {
-            if *NATIVE && in_menu {
+            // A wheel (weapon/emote/loadout pie) drives the right stick even
+            // while the title also flags the pie as a menu; otherwise the
+            // menu branch below zeroes the stick and the slice cannot move.
+            if *NATIVE && in_wheel {
+                (p.right_x, p.right_y) = wheel_pos;
+            } else if *NATIVE && in_menu {
                 if in_map {
                     (p.left_x, p.left_y) = if legendary() { (p.right_x, p.right_y) } else { map_stick };
                     p.left_trigger = p.left_trigger.max(map_zoom_triggers.0);
@@ -754,8 +759,6 @@ impl State {
                     p.buttons |= menu_dpad;
                 }
                 (p.right_x, p.right_y) = (0.0, 0.0);
-            } else if *NATIVE && in_wheel {
-                (p.right_x, p.right_y) = wheel_pos;
             }
             p
         };
