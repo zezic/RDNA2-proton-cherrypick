@@ -10,7 +10,8 @@
 #   - CP root sharing / joined submits / bind filter,
 #   - host lists borrowed while recording (memory),
 #   - BVH pages placed eagerly (RT),
-#   - loop-invariant loads hoisted in the translated shaders.
+#   - loop-invariant loads hoisted in the translated shaders,
+#   - up to 512 host lists in flight (VICTORY_LATE_MOST, from PedroRBC 1fbd812).
 #
 # `FFX_FG=1` (in the environment) also turns on FSR 3 frame generation: the
 # runtime's generator reads the title's velocity pass and shows about twice
@@ -51,5 +52,6 @@ args=(
     VICTORY_BORROW_RECORDING=1
     VICTORY_BVH_EAGER=1
     VICTORY_HOIST_LOADS=1
+    VICTORY_LATE_MOST=512
 )
 exec "$root/run.sh" "${args[@]}" "$@"
