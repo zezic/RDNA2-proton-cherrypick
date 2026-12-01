@@ -150,6 +150,34 @@ load.
   cut would be the next thing to try; a GPU pass breakdown (RGP) was not
   available in this session.
 
+## PR soak on `cherry`
+
+The upstream PRs were checked against this tree by patch id. Applied on
+`cherry` (all RT-on):
+
+- **#1 `VICTORY_BORROW_RECORDING`** (tbarnavon): the title's own lists give
+  their host list back when submitted. On the same cutscene the host lists
+  alive fell 2,979 → 2,555 and the run stayed at the same frame rate; it is a
+  memory/host-list fix, enabled in `run.conf`.
+- **#25 `VICTORY_BVH_EAGER`** (LOCKhart07): placeable RT pages go in place at
+  the first walk instead of first touch. The cutscene's >100 ms stalls fell
+  12 → 8 and its worst frame 221 → 142 ms in the A/B; enabled.
+- **#47 `VICTORY_KEEP_GPU_WRITTEN`** (Unverifiedd): uploads no longer put
+  title memory back over levels a GPU copy wrote (the “confetti” glitch).
+  On by default; no regression measured.
+
+Already present in this tree (no-op or superseded): #3, #11, #13, #28, #31,
+#43, #44, #45. Skipped: #15 (the old 1 GiB cap is gone here), #38 (conflicts
+with the RDNA 2 lazy-mapping path), #49 (this card takes the 2^21-view heap),
+#53/#42/#63/#58/#60 (HDR/FSFG/FSR-output/UI-size visual paths), #56 (vkd3d
+fix not on the default copy path), #26 (audit fixes mostly already in).
+
+The combined gameplay run (`borrow` + `eager`, 45 s drive) was 26.6 fps
+against 26.0 for the same build without them, with 2 stalls >80 ms against 5,
+1 >100 ms, and the same ~105 ms worst frame. `run.conf` now carries
+`VICTORY_BORROW_RECORDING=1` and `VICTORY_BVH_EAGER=1` in addition to the
+CP/join/bind-filter switches.
+
 ## Still open
 
 - 60 fps at 1080p on this title with this card was not reached. It is bounded
