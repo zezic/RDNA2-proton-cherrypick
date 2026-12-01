@@ -58,7 +58,7 @@ column is the frame that stalled in that second.
 
 ## What changed here
 
-`b7e8afe` (on this branch):
+`89c779c` (on this branch):
 
 - `watch.rs`: `Bits::clear_range` clears whole words, and the title mapping /
   freeing / kernel-write paths use it for `absent`, `held`, `protected`,
