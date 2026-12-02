@@ -17,6 +17,8 @@
 #   --no-async             the generator on the game queue instead of async compute
 #   --no-pad               no real pad (VICTORY_ONE_PAD=0); a pad is expected by default
 #   --output NAME          force a Sway output (default: newest HEADLESS-N>=2, else HEADLESS-1)
+#   --foreground           run in this process instead of detaching (a Punktfunk library
+#                          launch does: the host tracks the game and ends it with the session)
 #   --                        everything after is passed to run.sh unchanged
 #
 # Everything else (paths, Proton, caches) comes from run.conf / env.sh.
@@ -90,25 +92,37 @@ cmd_status() {
 }
 
 cmd_stop() {
-    local pid
+    local pid pids
     pid=$(game_window_pid)
-    if [ -z "$pid" ]; then
+    if [ -n "$pid" ]; then
+        # The window's close request: the title suspends its queues and exits as
+        # its own quit would (there is no Quit row in this build's pause menu).
+        swaymsg -t command "[pid=$pid] kill" >/dev/null 2>&1 || true
+        for _ in $(seq 1 20); do
+            title_running || { echo "stopped"; return 0; }
+            sleep 0.5
+        done
+        echo "the window did not close in 10 s; ending the runtime" >&2
+    fi
+    # No window: a stream's screen may already be gone, and the suspended title
+    # with it has no window of ours. End the runtime process itself, so a
+    # session-end hook (or an operator stop) does not leave it behind.
+    pids=$(pgrep -f 'victory\.exe run' 2>/dev/null || true)
+    if [ -z "$pids" ]; then
         echo "the title is not running"
         return 0
     fi
-    # The window's close request: the title suspends its queues and exits as
-    # its own quit would (there is no Quit row in this build's pause menu).
-    swaymsg -t command "[pid=$pid] kill" >/dev/null 2>&1 || true
+    kill -TERM $pids 2>/dev/null || true
     for _ in $(seq 1 20); do
-        title_running || { echo "stopped"; return 0; }
+        pgrep -f 'victory\.exe run' >/dev/null 2>&1 || { echo "stopped"; return 0; }
         sleep 0.5
     done
-    echo "still running after 10 s; not forcing (unsaved progress)" >&2
-    return 1
+    kill -KILL $pids 2>/dev/null || true
+    echo "stopped (forced)"
 }
 
 cmd_start() {
-    local res=1920x1080 scale=1.0 fg=1 async=1 one_pad=1 output=""
+    local res=1920x1080 scale=1.0 fg=1 async=1 one_pad=1 output="" foreground=0
     local extra=()
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -137,6 +151,7 @@ cmd_start() {
             --pad) one_pad=1; shift ;;
             --no-pad) one_pad=0; shift ;;
             --output) output=${2:?--output needs a name}; shift 2 ;;
+            --foreground) foreground=1; shift ;;
             --) shift; extra=("$@"); break ;;
             -h|--help) sed -n '2,30p' "$0"; return 0 ;;
             *) die "unknown option: $1 (try --help)" ;;
@@ -175,10 +190,17 @@ cmd_start() {
     # cannot hold 30 fps base in the heavy scenes, and the user wants FG on).
     [ "$fg" = 1 ] && args+=(VICTORY_FG_MIN_BASE_FPS=0)
     [ "$one_pad" = 1 ] && args+=(VICTORY_ONE_PAD=1)
+    [ "$foreground" = 1 ] && args+=(VICTORY_NO_SYSTEMD=1)
 
     echo "screen:  $output"
     echo "mode:    ${res} @ render scale ${scale}, frame generation $([ "$fg" = 1 ] && echo on || echo off)"
     echo "log:     $log"
+    if [ "$foreground" = 1 ]; then
+        # A Punktfunk library launch: stay the host's child, so the host sees the
+        # game run and end (the launch command must not detach).
+        echo "running in the foreground; the host tracks this process"
+        exec env "${env_args[@]}" "$root/run.sh" "${args[@]}" "${extra[@]}"
+    fi
     setsid nohup env "${env_args[@]}" "$root/run.sh" "${args[@]}" "${extra[@]}" >"$log" 2>&1 </dev/null &
     echo "started"
 }

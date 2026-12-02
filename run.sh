@@ -135,5 +135,11 @@ case "$mode" in
   warm-all) args=(warm); if [ -n "${WARM_ARGS:-}" ]; then read -r -a warm_extra <<<"$WARM_ARGS"; args+=("${warm_extra[@]}"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
+if [ "${VICTORY_NO_SYSTEMD:-0}" = 1 ]; then
+  # A Punktfunk library launch runs as the host's own child, so the host can
+  # see the game window and end the title with the session: no systemd-run
+  # scope between them (a scope would put the game outside its process tree).
+  exec unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+fi
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
