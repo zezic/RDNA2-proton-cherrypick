@@ -8487,22 +8487,20 @@ impl Host {
             let paced = p.framegen.as_ref().is_some_and(|fg| fg.paced());
             let sync = u32::from(paced && !fg_sync0());
             let traced = p.framegen.is_some() && fg_trace_presents();
-            // SAFETY: a live proxy swap chain; its count of the images the
-            // real swap chain has shown so far.
-            let shown_before = traced.then(|| unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(0));
+            // SAFETY: a live proxy swap chain. Its count of the images the
+            // real swap chain has shown so far lags by one present: the proxy
+            // presents generated frames on its own pacer thread. The images
+            // of present `frame` are the next trace line's `shown` minus this
+            // one's.
+            let shown = traced.then(|| unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(0));
             let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
-            if let Some(before) = shown_before {
-                // SAFETY: as above. `images` counts what this present put on
-                // the real swap chain (1, or 2 with a generated frame);
-                // `made` what the generator put in its dispatch description.
-                let after = unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(before);
+            if let Some(shown) = shown {
                 tracing::info!(
                     frame,
                     buffer = index,
                     generated,
                     sync,
-                    images = after.saturating_sub(before),
-                    made = crate::framegen::last_generated(),
+                    shown,
                     "FidelityFX frame generation: present"
                 );
             }

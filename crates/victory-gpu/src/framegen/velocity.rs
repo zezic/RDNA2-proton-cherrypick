@@ -409,6 +409,14 @@ pub(crate) fn take_hudless() -> Option<Arc<HostTexture>> {
     HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The HUD-less frame held for the next present (the `VICTORY_FG_MARK` bar is
+/// stamped into it too, on a grey pad: the proxy's UI extraction then takes
+/// every bit from the real frame, so a generated frame carries the number of
+/// its own present, not bits left in its output slot).
+pub(crate) fn hudless_held() -> Option<Arc<HostTexture>> {
+    HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// The FidelityFX description of the HUD-less texture `texture`.
 pub(crate) fn hudless_description(texture: &HostTexture) -> [u32; 8] {
     // SAFETY: a live texture.

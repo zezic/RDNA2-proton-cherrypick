@@ -518,9 +518,6 @@ struct Generator {
 
 /// Total interpolated frames generated across presenters (for the HUD).
 static TOTAL_GENERATED: AtomicU64 = AtomicU64::new(0);
-/// The count the generator left in the last dispatch's description (1 when it
-/// produced a frame, 0 when the proxy did not run it): for the present trace.
-static LAST_GENERATED: AtomicU32 = AtomicU32::new(0);
 /// Currently armed frame-generation mode: `0` off/disarmed, `3` FG 3.x.
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
 
@@ -530,12 +527,6 @@ pub(crate) fn hud_status() -> (u8, u64) {
         ACTIVE_MODE.load(Ordering::Relaxed),
         TOTAL_GENERATED.load(Ordering::Relaxed),
     )
-}
-
-/// What the generator left in its last dispatch's description: 1 when it
-/// produced a frame, 0 when the proxy did not dispatch one (`VICTORY_FG_TRACE_PRESENTS`).
-pub(crate) fn last_generated() -> u32 {
-    LAST_GENERATED.load(Ordering::Relaxed)
 }
 
 /// The last app present and its smoothed interval, for the drop rule.
@@ -628,6 +619,21 @@ fn min_base_fps() -> f32 {
     })
 }
 
+/// `VICTORY_FG_GUARD=0`: no late-frame guard or drop rule — every present
+/// with inputs generates, and the proxy is never switched off between
+/// presents (its presenter thread is torn down and re-armed by a configure
+/// with generation disabled; measured with `VICTORY_FG_MARK`).
+fn guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORY_FG_GUARD").is_ok_and(|v| v.trim() == "0");
+        if !on {
+            tracing::info!("FidelityFX frame generation: no late-frame guard (VICTORY_FG_GUARD=0)");
+        }
+        on
+    })
+}
+
 /// `VICTORY_FG_ASYNC=1`: let the proxy generate asynchronously instead of
 /// holding Present until the generated frame is ready.
 fn allow_async() -> bool {
@@ -659,7 +665,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
     // dispatch description the SDK owns.
     let g = unsafe { &*user.cast::<Generator>() };
-    if too_late_for_slot() {
+    if guard() && too_late_for_slot() {
         if std::env::var("VICTORY_FG_CHECK").is_ok_and(|v| v.trim() == "1") {
             // Automatic detector: the moment a generated frame cannot make
             // its slot (and would be shown after a newer real frame).
@@ -685,7 +691,6 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: the description is live for this call; the SDK may update
         // the generated-frame count in it.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
-        LAST_GENERATED.store(count, Ordering::Relaxed);
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
         TOTAL_GENERATED.fetch_add(u64::from(count), Ordering::Relaxed);
     } else {
@@ -953,7 +958,7 @@ impl Presentation {
             let ema = *PRESENT_EMA_MS.lock().unwrap_or_else(|e| e.into_inner());
             ema > 0.0 && 1000.0 / ema < min_base_fps()
         };
-        if slow {
+        if guard() && slow {
             static LOGGED: AtomicU32 = AtomicU32::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
                 tracing::info!(frame, min = min_base_fps(), "FidelityFX frame generation: base rate below the headroom gate; no generated frames");
@@ -971,7 +976,7 @@ impl Presentation {
         let presented = unsafe { chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
         let done = presented.saturating_sub(self.base_count);
         let backlog = self.queued_images.saturating_sub(done);
-        if !gpu_ready || backlog >= 2 {
+        if guard() && (!gpu_ready || backlog >= 2) {
             if !gpu_ready {
                 self.skipped_gpu_busy += 1;
             } else {

@@ -33,6 +33,10 @@ const MARGIN: u32 = 8;
 /// Upload buffers kept turning: a present's copy may still be in the air when
 /// the CPU writes the next number.
 const RING: usize = 16;
+/// The host's copy-destination state and the one frame generation reads the
+/// HUD-less texture in.
+const COPY_DEST: u32 = 0x400;
+const HOST_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -51,6 +55,9 @@ pub(crate) fn wanted() -> bool {
 
 struct Marker {
     uploads: Vec<(ID3D12Resource, *mut u8)>,
+    /// A grey rect the size of the bar, for the HUD-less copy (the UI
+    /// extraction's contrast test always passes against it).
+    grey: (ID3D12Resource, *mut u8),
     pitch: u32,
     turn: usize,
     size: u64,
@@ -66,7 +73,10 @@ impl Marker {
         let pitch = (WIDTH * 4).next_multiple_of(256);
         let size = u64::from(pitch) * u64::from(HEIGHT);
         let uploads = (0..RING).map(|_| host.upload_buffer(size)).collect::<Option<Vec<_>>>()?;
-        Some(Self { uploads, pitch, turn: 0, size })
+        let grey = host.upload_buffer(size)?;
+        // SAFETY: a mapped upload buffer of `size` bytes we own.
+        unsafe { std::slice::from_raw_parts_mut(grey.1, size as usize).fill(128) };
+        Some(Self { uploads, grey, pitch, turn: 0, size })
     }
 
     /// Writes `number` into the next upload buffer as its patches and hands
@@ -145,4 +155,42 @@ pub(crate) fn draw(host: &Host, list: &HostList, back: &ID3D12Resource, (width, 
     unsafe {
         list.list.CopyTextureRegion(&dst, width - WIDTH - MARGIN, MARGIN, 0, &src, None);
     }
+    // The same area of the HUD-less copy is grey: the proxy's UI extraction
+    // takes the bar from the real frame whatever the scene there (see
+    // `velocity::hudless_held`).
+    let Some(hudless) = crate::framegen::velocity::hudless_held() else { return };
+    let grey = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above, for the grey upload buffer.
+        pResource: unsafe { std::mem::transmute_copy(&marker.grey.0) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: WIDTH,
+                    Height: HEIGHT,
+                    Depth: 1,
+                    RowPitch: marker.pitch,
+                },
+            },
+        },
+    };
+    let hudless_dst = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above, for the live HUD-less texture.
+        pResource: unsafe { std::mem::transmute_copy(&hudless.texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: an open list; both live textures, of one size and format.
+    unsafe {
+        if let Some(barrier) = list.move_texture(&hudless, COPY_DEST) {
+            list.list.ResourceBarrier(&[barrier]);
+        }
+        list.list.CopyTextureRegion(&hudless_dst, width - WIDTH - MARGIN, MARGIN, 0, &grey, None);
+        if let Some(barrier) = list.move_texture(&hudless, HOST_NON_PIXEL_SHADER_RESOURCE) {
+            list.list.ResourceBarrier(&[barrier]);
+        }
+    }
+    list.keep(&hudless.texture);
 }

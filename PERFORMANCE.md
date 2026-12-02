@@ -265,41 +265,61 @@ as FSR 4's generator is RX 9000 only). The `VICTORY_FG_TRACE=1` switch logs
 every unique fullscreen pipeline once, for re-identifying the velocity/HUD
 pairs on another title build.
 
-## Why the FSR 3 frames repeat (read from the SDK source)
+## Why the FSR 3 frames repeat
 
-Measured on the composited streamed output (Punktfunk's own portal capture, so
-no client in the path): with FG on, ~25% of moving frames repeat the previous
-real frame exactly (a match three 60 Hz samples back, i.e. one base frame at
-~17-20 fps). With FG paused: 0. The repeats survive every integration switch
-we tried: buffers 3/4/5, HUD-less on/off, UI-plane composer on/off,
-`VICTORY_FRAMEGEN_AHEAD` 0/1, `VICTORY_FG_SETTLE=1`, `VICTORY_FG_FENCE_WAIT=1`,
-`VICTORY_FG_SYNC0=1`, `VICTORY_FG_ASYNC=1`, `VICTORY_FRAMEGEN_ONLY_GENERATED=1`,
-delayed velocity inputs, and a corrected `frameTime` (it was 90-320 ms on a
-~53 ms frame; now the smoothed present interval).
+**Corrected 2026-12-02 (evening).** The earlier reading — that the repeats are
+the SDK's "present the real frame when the interpolated one is late" fallback —
+was based on an H.264 portal capture scored by `analyze_frames.py`. That score
+cannot separate a held back buffer from a generated frame that resembles an
+older one, and the capture path can reorder frames, so the diagnosis was not
+sound. What was measured instead:
 
-The deciding code is AMD's, in the FidelityFX SDK (`Kits/FidelityFX/
-framegeneration/fsr3/dx12/FrameInterpolationSwapchainDX12.cpp`):
+`VICTORY_FG_MARK=1` draws the present number, scrambled, into every back buffer
+as a 6x4 barcode in the top right (and greys the same area of the HUD-less copy
+so the proxy's UI extraction always takes the bar from the real frame).
+`tools/fg-mark.py` captures that 96x64 region with `grim` at the compositor's
+rate and prints every image whose number is lower than one already shown — an
+older present's image displayed after a newer one. Two independent capture
+paths (grim raw and the Punktfunk portal) agree on every event.
 
-- `presentInterpolated()` schedules the interpolated frame and, unless
-  `onlyPresentInterpolated`, the real one (`fiInterpolated.doPresent`,
-  `fiReal.doPresent`).
-- the interpolated frame is only presented if the generator produced it
-  (`interpolatedFrame.resource != nullptr`); otherwise the real frame is
-  presented in its place (`presentInterpolated`, `dispatchInterpolationCommands`).
-- the pacing thread presents the scheduled frames against the display; when
-  the interpolated frame misses its slot (the interpolation runs on the
-  present queue of an already GPU-saturated title), the real frame is shown
-  again — the repeat we see.
+- F7 paused (the proxy presents plain frames): **0** inversions in 20 s.
+- FG on (the launcher's defaults): about **one present in 20-30** shows an
+  image from an earlier present. The images are genuine (both capture paths
+  see them), not encoding artefacts.
+- Presenting only generated frames (`VICTORY_FRAMEGEN_ONLY_GENERATED=1`) drops
+  them to ~2 in 20 s, so it is mostly the **real frame of the pair** that is
+  old, not the interpolated one.
+- The guard and drop rule, `VICTORY_FRAMEGEN_AHEAD=0`, `VICTORY_FG_SETTLE=1`,
+  `VICTORY_FG_ASYNC=0`, `VICTORY_FG_SYNC0=1` and a constant sync interval make
+  no clear difference; `VICTORY_FG_GUARD=0` (never skip) does not either.
 
-So the repeats are the SDK's fallback pacing on a saturated GPU at a low base
-rate, not a bug in the runtime's present path: our ids advance by exactly one
-per frame (`ffx_framegeneration.h` requires that), the proxy's buffer rotation
-is correct, and the window's own content is ordered. `VICTORY_FG_SETTLE`,
-`_SYNC0`, `_ASYNC`, `_HUDLESS`, `_BUFFERS` and `_INPUT_DELAY` remain as
-diagnostics, off by default.
+One related bug was found and fixed: Wine's Direct3D 12 swap chain
+(`dlls/dxgi/swapchain.c`) changes its Vulkan present mode, and recreates its
+Vulkan swap chain, whenever the present sync interval changes. The late-frame
+guard used to alternate `Present(1)` and `Present(0)` every few presents, and
+inversions clustered right after those recreations. The proxy now presents
+with one interval while frame generation is on (`Presentation::paced`: the
+display's) and immediate while it is paused, so the interval changes only at
+menu/world transitions.
+
+The remaining steady-state inversions are open; `FRAMEGEN-HANDOFF.md` lists
+what to look at next (the proxy's real-frame composite and Wine's asynchronous
+DXGI blit). The switches `VICTORY_FG_GUARD=0`, `VICTORY_FG_TRACE_PRESENTS=1`
+and `VICTORY_FG_MARK=1` are diagnostics, off by default; `VICTORY_FG_SETTLE`,
+`_SYNC0`, `_ASYNC`, `_HUDLESS`, `_BUFFERS` and `_INPUT_DELAY` remain likewise.
 
 Keep frame generation opt-in (`FFX_FG=1`): it doubles the shown rate and the
-HUD stays crisp, but at a base of ~17-20 fps roughly a quarter of the
-interpolated frames are real-frame repeats. It becomes smooth when the base
-rate is high enough for the interpolation to land in its slot (GPU headroom),
-which this title with RT does not leave.
+HUD stays crisp, at the cost of a rare repeated image.
+
+<!-- History (the old, superseded reading) -->
+<!--
+The repeats survive every integration switch we tried: buffers 3/4/5,
+HUD-less on/off, UI-plane composer on/off, `VICTORY_FRAMEGEN_AHEAD` 0/1,
+`VICTORY_FG_SETTLE=1`, `VICTORY_FG_FENCE_WAIT=1`, `VICTORY_FG_SYNC0=1`,
+`VICTORY_FG_ASYNC=1`, `VICTORY_FRAMEGEN_ONLY_GENERATED=1`, delayed velocity
+inputs, and a corrected `frameTime`. `presentInterpolated()` schedules
+interpolated+real; the interpolated frame is only presented when the generator
+produced it; the real frame fills its place otherwise. That was read as the
+cause; the marker measurement above shows the fallback writes the *current*
+real frame, so it cannot produce an older image.
+-->
