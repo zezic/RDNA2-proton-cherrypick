@@ -7582,6 +7582,8 @@ struct Presenter {
     framegen: Option<crate::framegen::Presentation>,
     /// The F1 settings menu, drawn over the picture (Dolores c9cf41a2).
     menu: menu::Menu,
+    /// The flight of the previous present (0: none), for the late-frame guard.
+    last_flight: u64,
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -8226,6 +8228,19 @@ impl Host {
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
+            // `VICTORY_FG_CHECK=1`: the proxy must hand out the next buffer in
+            // rotation. Anything else is a buffer that already holds content
+            // from an earlier frame: the backwards-presentation condition.
+            if p.framegen.is_some() && fg_check() {
+                static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+                let last = LAST.swap(i64::from(index), std::sync::atomic::Ordering::Relaxed);
+                let count = buffers_with_framegen();
+                if last >= 0 && index != (last as u32 + 1) % count {
+                    panic!(
+                        "FidelityFX frame generation: back buffer {index} after {last} (count {count}) at frame {frame}: an old buffer would be presented"
+                    );
+                }
+            }
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
@@ -8418,8 +8433,12 @@ impl Host {
             }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
+            // The guard needs to know whether the previous present's work has
+            // landed: on a saturated GPU a generated frame made now cannot be
+            // shown before the next real one.
+            let gpu_ready = p.last_flight == 0 || FINISHED.load(Ordering::Acquire) >= p.last_flight;
             let generated = match &mut p.framegen {
-                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
+                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, gpu_ready),
                 None => false,
             };
             copy.close();
@@ -8434,6 +8453,7 @@ impl Host {
                     0
                 }
             };
+            p.last_flight = flown;
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -8545,6 +8565,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 framegen,
+                last_flight: 0,
                 menu: menu::Menu::new(),
             })
         }
@@ -9522,6 +9543,13 @@ mod batch {
 
 /// `VICTORY_FG_SETTLE=1`: wait for the card before each frame-generated
 /// present (see the Present in `present_planes`).
+/// `VICTORY_FG_CHECK=1`: panic when the proxy hands out a back buffer that is
+/// not the next in rotation (the backwards-presentation condition).
+fn fg_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `VICTORY_FG_SYNC0=1`: generated presents use sync interval 0.
 fn fg_sync0() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -9531,7 +9559,7 @@ fn fg_sync0() -> bool {
 /// `VICTORY_FG_HUDLESS=0`: present the composed frame with no HUD-less colour.
 fn fg_hudless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_FG_HUDLESS").is_ok_and(|v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_HUDLESS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Swap chain buffers with frame generation: `VICTORY_FG_BUFFERS`, else 4.

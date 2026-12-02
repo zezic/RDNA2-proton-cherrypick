@@ -529,6 +529,38 @@ pub(crate) fn hud_status() -> (u8, u64) {
     )
 }
 
+/// The last app present and its smoothed interval, for the drop rule.
+static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static PRESENT_EMA_MS: Mutex<f32> = Mutex::new(0.0);
+
+/// Whether a generated frame produced now would reach the pacer after the
+/// next real frame is due: the drop rule declines it, so the pacer shows the
+/// real frame instead of a held, older image after a newer one.
+fn too_late_for_slot() -> bool {
+    let ema = *PRESENT_EMA_MS.lock().unwrap_or_else(|e| e.into_inner());
+    let last = *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+    match last {
+        Some(at) if ema > 0.0 => {
+            // The slot is inside the interval; past its end the next real is
+            // already due, so a generated frame can only be shown out of order.
+            at.elapsed().as_secs_f32() * 1000.0 >= ema * late_fraction()
+        }
+        _ => false,
+    }
+}
+
+/// `VICTORY_FG_LATE_FRACTION` (default 0.9): fraction of the real interval
+/// after which a generated frame is dropped.
+fn late_fraction() -> f32 {
+    static ON: OnceLock<f32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FG_LATE_FRACTION")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(0.9, |v| v.clamp(0.1, 1.5))
+    })
+}
+
 /// F7 pauses frame generation and starts it again. The proxy swap chain
 /// stays, so a paused present is an ordinary one (as with no upscaled frame).
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -575,6 +607,18 @@ fn poll_key() {
     }
 }
 
+/// `VICTORY_FG_MIN_BASE_FPS` (default 30): below this real-frame rate the
+/// interpolation cannot land in its display slot, so none is made.
+fn min_base_fps() -> f32 {
+    static ON: OnceLock<f32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FG_MIN_BASE_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0)
+    })
+}
+
 /// `VICTORY_FG_ASYNC=1`: let the proxy generate asynchronously instead of
 /// holding Present until the generated frame is ready.
 fn allow_async() -> bool {
@@ -606,6 +650,26 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
     // dispatch description the SDK owns.
     let g = unsafe { &*user.cast::<Generator>() };
+    if too_late_for_slot() {
+        if std::env::var("VICTORY_FG_CHECK").is_ok_and(|v| v.trim() == "1") {
+            // Automatic detector: the moment a generated frame cannot make
+            // its slot (and would be shown after a newer real frame).
+            // `panic!` here aborts across the SDK callback with the message.
+            panic!(
+                "FidelityFX frame generation: generated frame past its slot (interval {:.1} ms); a held/backwards frame follows",
+                *PRESENT_EMA_MS.lock().unwrap_or_else(|e| e.into_inner())
+            );
+        }
+        static DROPPED: AtomicU64 = AtomicU64::new(0);
+        let n = DROPPED.fetch_add(1, Ordering::Relaxed);
+        if n < 40 {
+            tracing::info!(n, "FidelityFX frame generation: generated frame dropped as late");
+        }
+        // SAFETY: a live dispatch description; no dispatch, and the SDK sees
+        // no generated frame, so it presents the real one instead.
+        unsafe { std::ptr::addr_of_mut!((*desc).count).write(0) };
+        return OK;
+    }
     // SAFETY: as above.
     let code = unsafe { (g.context.api.dispatch)(&mut { g.context.handle }, desc.cast()) };
     if code == OK {
@@ -634,6 +698,14 @@ pub(crate) struct Presentation {
     base_presents: u32,
     logged: bool,
     presents: u64,
+    /// Images we have asked the proxy to present (1 a plain frame, 2 with a
+    /// generated one), against what it has actually presented — its backlog.
+    queued_images: u64,
+    /// The proxy's present count at creation.
+    base_count: u64,
+    /// Presents skipped by the late-frame guard, and why.
+    skipped_backlog: u64,
+    skipped_gpu_busy: u64,
 }
 
 impl Presentation {
@@ -671,8 +743,10 @@ impl Presentation {
             return None;
         }
         // SAFETY: the SDK returned an owned IDXGISwapChain4 reference.
-        let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
+        let swap_chain: IDXGISwapChain3 = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
         tracing::info!(provider = proxy.provider(), "FidelityFX frame generation: proxy swap chain");
+        // SAFETY: a live proxy swap chain.
+        let base_count = unsafe { swap_chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
         if fence_waits() {
             let code = proxy.pace(true);
             tracing::info!(
@@ -694,6 +768,10 @@ impl Presentation {
                 base_presents: 0,
                 logged: false,
                 presents: 0,
+                queued_images: 0,
+                base_count,
+                skipped_backlog: 0,
+                skipped_gpu_busy: 0,
             },
         ))
     }
@@ -754,6 +832,20 @@ impl Presentation {
     /// configured and given the last submitted upscale's depth and motion
     /// (recorded into `list`, which runs before the present). True if
     /// frames will be generated for this present.
+    /// A present the guard passes on: no generated frame, the proxy takes its
+    /// plain path, and the configure id still advances by one (the SDK's
+    /// `frameID` rule), so a later re-arm never resets it.
+    fn skip_present(&mut self, chain: &IDXGISwapChain3) {
+        if let Some(g) = &self.generator {
+            let _ = g
+                .context
+                .configure(&mut self.config(chain, false, [0; 2], None));
+        }
+        self.armed = false;
+        self.next_id += 1;
+        self.queued_images += 1;
+    }
+
     pub(crate) fn prepare(
         &mut self,
         chain: &IDXGISwapChain3,
@@ -761,6 +853,7 @@ impl Presentation {
         list: &HostList,
         display: [u32; 2],
         frame: u64,
+        gpu_ready: bool,
     ) -> bool {
         poll_key();
         self.presents += 1;
@@ -773,7 +866,68 @@ impl Presentation {
             take_inputs();
             velocity::take();
             velocity::take_hudless();
-            self.disable(chain);
+            self.skip_present(chain);
+            return false;
+        }
+        // Headroom gate: the SDK starts the interpolation only after this
+        // frame's GPU work, so when a real frame already fills the interval
+        // the generated frame cannot make its slot (measured: the pacer then
+        // shows a held, older image). Below the threshold, generate nothing.
+        {
+            let now = std::time::Instant::now();
+            let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(previous) = *last {
+                let dt = (now - previous).as_secs_f32() * 1000.0;
+                if dt.is_finite() && (1.0..=1000.0).contains(&dt) {
+                    let mut ema = PRESENT_EMA_MS.lock().unwrap_or_else(|e| e.into_inner());
+                    *ema = if *ema <= 0.0 { dt } else { *ema * 0.85 + dt * 0.15 };
+                }
+            }
+            *last = Some(now);
+        }
+        let slow = {
+            let ema = *PRESENT_EMA_MS.lock().unwrap_or_else(|e| e.into_inner());
+            ema > 0.0 && 1000.0 / ema < min_base_fps()
+        };
+        if slow {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                tracing::info!(frame, min = min_base_fps(), "FidelityFX frame generation: base rate below the headroom gate; no generated frames");
+            }
+            take_inputs();
+            velocity::take();
+            velocity::take_hudless();
+            self.skip_present(chain);
+            return false;
+        }
+        // The late-frame guard: a generated frame is only made while the
+        // pacer has caught up and the previous frame's work has landed.
+        // Otherwise it cannot be shown before the next real frame and would
+        // either be a wasted dispatch or (as measured) a backwards step.
+        let presented = unsafe { chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
+        let done = presented.saturating_sub(self.base_count);
+        let backlog = self.queued_images.saturating_sub(done);
+        if !gpu_ready || backlog >= 2 {
+            if !gpu_ready {
+                self.skipped_gpu_busy += 1;
+            } else {
+                self.skipped_backlog += 1;
+            }
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                tracing::info!(
+                    frame,
+                    gpu_ready,
+                    backlog,
+                    skipped_gpu_busy = self.skipped_gpu_busy,
+                    skipped_backlog = self.skipped_backlog,
+                    "FidelityFX frame generation: late-frame guard skipped generation"
+                );
+            }
+            take_inputs();
+            velocity::take();
+            velocity::take_hudless();
+            self.skip_present(chain);
             return false;
         }
         // An upscale's inputs when the title makes one (Series S), else the
@@ -898,6 +1052,7 @@ impl Presentation {
         }
         self.last_frame = frame;
         self.next_id += 1;
+        self.queued_images += 2;
         self.continuous += u64::from(!reset);
         ACTIVE_MODE.store(3, Ordering::Relaxed);
         if self.next_id == 1 {
