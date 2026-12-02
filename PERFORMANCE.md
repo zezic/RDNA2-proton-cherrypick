@@ -264,3 +264,42 @@ rate. `VICTORY_FIDELITYFX_FRAMEGEN=4` is accepted (it maps to FSR 3 here,
 as FSR 4's generator is RX 9000 only). The `VICTORY_FG_TRACE=1` switch logs
 every unique fullscreen pipeline once, for re-identifying the velocity/HUD
 pairs on another title build.
+
+## Why the FSR 3 frames repeat (read from the SDK source)
+
+Measured on the composited streamed output (Punktfunk's own portal capture, so
+no client in the path): with FG on, ~25% of moving frames repeat the previous
+real frame exactly (a match three 60 Hz samples back, i.e. one base frame at
+~17-20 fps). With FG paused: 0. The repeats survive every integration switch
+we tried: buffers 3/4/5, HUD-less on/off, UI-plane composer on/off,
+`VICTORY_FRAMEGEN_AHEAD` 0/1, `VICTORY_FG_SETTLE=1`, `VICTORY_FG_FENCE_WAIT=1`,
+`VICTORY_FG_SYNC0=1`, `VICTORY_FG_ASYNC=1`, `VICTORY_FRAMEGEN_ONLY_GENERATED=1`,
+delayed velocity inputs, and a corrected `frameTime` (it was 90-320 ms on a
+~53 ms frame; now the smoothed present interval).
+
+The deciding code is AMD's, in the FidelityFX SDK (`Kits/FidelityFX/
+framegeneration/fsr3/dx12/FrameInterpolationSwapchainDX12.cpp`):
+
+- `presentInterpolated()` schedules the interpolated frame and, unless
+  `onlyPresentInterpolated`, the real one (`fiInterpolated.doPresent`,
+  `fiReal.doPresent`).
+- the interpolated frame is only presented if the generator produced it
+  (`interpolatedFrame.resource != nullptr`); otherwise the real frame is
+  presented in its place (`presentInterpolated`, `dispatchInterpolationCommands`).
+- the pacing thread presents the scheduled frames against the display; when
+  the interpolated frame misses its slot (the interpolation runs on the
+  present queue of an already GPU-saturated title), the real frame is shown
+  again — the repeat we see.
+
+So the repeats are the SDK's fallback pacing on a saturated GPU at a low base
+rate, not a bug in the runtime's present path: our ids advance by exactly one
+per frame (`ffx_framegeneration.h` requires that), the proxy's buffer rotation
+is correct, and the window's own content is ordered. `VICTORY_FG_SETTLE`,
+`_SYNC0`, `_ASYNC`, `_HUDLESS`, `_BUFFERS` and `_INPUT_DELAY` remain as
+diagnostics, off by default.
+
+Keep frame generation opt-in (`FFX_FG=1`): it doubles the shown rate and the
+HUD stays crisp, but at a base of ~17-20 fps roughly a quarter of the
+interpolated frames are real-frame repeats. It becomes smooth when the base
+rate is high enough for the interpolation to land in its slot (GPU headroom),
+which this title with RT does not leave.

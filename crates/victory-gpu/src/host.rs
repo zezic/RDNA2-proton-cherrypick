@@ -8186,9 +8186,10 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
+            let buffers = if crate::framegen::enabled() { buffers_with_framegen() } else { BUFFERS };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -8264,7 +8265,7 @@ impl Host {
             // before this runtime composites the title's interface plane and
             // draws the F3 panel on the output frame: the generated frames
             // interpolate the scene, and the interface stays crisp.
-            if crate::framegen::velocity::hudless_wanted() {
+            if crate::framegen::velocity::hudless_wanted() && fg_hudless() {
                 crate::framegen::velocity::copy_hudless_scene(copy, texture, state_u32);
             }
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
@@ -8446,8 +8447,19 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // `VICTORY_FG_SETTLE=1`: let this present's copy (and the rest of
+            // the queue) land before the proxy reads the frame. Without it the
+            // proxy can read the buffer's previous image on a title that
+            // presents through vkd3d, and a generated frame repeats it.
+            if p.framegen.is_some() && fg_settle() {
+                settle_for_present();
+            }
             // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            // `VICTORY_FG_SYNC0=1`: present immediately instead of at the
+            // display's sync interval when generating.
+            let sync = u32::from(generated && !fg_sync0());
+            let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
+
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -8488,6 +8500,10 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // Frame generation keeps a frame of its own while it interpolates;
+            // two buffers then leave it none to read and a buffer's older
+            // image comes back (frames 1..6, then 4 again). Three give it one.
+            let buffers = if crate::framegen::enabled() { buffers_with_framegen() } else { BUFFERS };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -8497,7 +8513,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -9502,6 +9518,36 @@ mod batch {
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
     }
+}
+
+/// `VICTORY_FG_SETTLE=1`: wait for the card before each frame-generated
+/// present (see the Present in `present_planes`).
+/// `VICTORY_FG_SYNC0=1`: generated presents use sync interval 0.
+fn fg_sync0() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_SYNC0").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_FG_HUDLESS=0`: present the composed frame with no HUD-less colour.
+fn fg_hudless() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_HUDLESS").is_ok_and(|v| v.trim() != "0"))
+}
+
+/// Swap chain buffers with frame generation: `VICTORY_FG_BUFFERS`, else 4.
+fn buffers_with_framegen() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FG_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(BUFFERS + 1, |n| n.clamp(2, 8))
+    })
+}
+
+fn fg_settle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_SETTLE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// (`VICTORY_CP_JOIN_SUBMITS=1`, off) The parts of a joined submission go to

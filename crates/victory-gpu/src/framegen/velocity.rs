@@ -235,9 +235,27 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
         },
     };
     SEEN.store(true, Ordering::Relaxed);
+    note_recorded();
     list.defer_host(move || {
         *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs.clone());
     });
+}
+
+/// When the last velocity pass was recorded, for the input-age diagnostic.
+static RECORDED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// At an upscale/pass recorded into `list`: remember when, so the present can
+/// say how old its inputs are (a present should use its own frame's pass).
+pub(crate) fn note_recorded() {
+    *RECORDED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// Milliseconds since the last recorded velocity pass, at a present.
+pub(crate) fn input_age_ms() -> Option<f32> {
+    RECORDED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|at| at.elapsed().as_secs_f32() * 1000.0)
 }
 
 /// At a present: the last submitted velocity pass's inputs (taken), with

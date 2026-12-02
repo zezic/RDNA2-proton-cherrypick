@@ -395,6 +395,21 @@ pub(crate) fn ahead() -> bool {
     })
 }
 
+/// `VICTORY_FG_INPUT_DELAY=1`: use the inputs that were current at the
+/// previous present instead of the newest. A title that submits its next
+/// frame's velocity pass before this frame's Present hands the generator the
+/// next frame's motion; one present of delay pairs it back.
+fn input_delay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FG_INPUT_DELAY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: inputs delayed by one present (VICTORY_FG_INPUT_DELAY=1)");
+        }
+        on
+    })
+}
+
 /// What frame generation needs of an upscaled frame (see
 /// `external::FrameInputs`), with the host copies of its depth and motion
 /// vectors, which it holds.
@@ -560,6 +575,32 @@ fn poll_key() {
     }
 }
 
+/// `VICTORY_FG_ASYNC=1`: let the proxy generate asynchronously instead of
+/// holding Present until the generated frame is ready.
+fn allow_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FG_ASYNC").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: generating asynchronously (VICTORY_FG_ASYNC=1)");
+        }
+        on
+    })
+}
+
+/// `VICTORY_FRAMEGEN_ONLY_GENERATED=1`: the proxy's own frames are the only
+/// ones shown, so its pacing owns the display order.
+fn only_generated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FRAMEGEN_ONLY_GENERATED").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: only its frames are shown (VICTORY_FRAMEGEN_ONLY_GENERATED=1)");
+        }
+        on
+    })
+}
+
 /// The proxy's call during Present: generate the frames.
 unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
@@ -693,7 +734,7 @@ impl Presentation {
             generate_callback: generator.map(|_| generate as Callback),
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
-            allow_async: false,
+            allow_async: armed && allow_async(),
             hudless: hudless.map_or(
                 Resource { resource: null_mut(), description: [0; 8], state: 0 },
                 |h| Resource {
@@ -703,7 +744,7 @@ impl Presentation {
                 },
             ),
             flags: 0,
-            only_generated: false,
+            only_generated: armed && only_generated(),
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
         }
@@ -738,10 +779,46 @@ impl Presentation {
         // An upscale's inputs when the title makes one (Series S), else the
         // velocity pass's (Series X, which lays the world on the frame
         // itself), with the frame before its HUD draw.
-        let (input, hudless, velocity_pass) = match take_inputs() {
+        let (mut input, hudless, velocity_pass) = match take_inputs() {
             Some(input) => (Some(input), None, false),
             None => (velocity::take(), velocity::take_hudless(), true),
         };
+        if input_delay() {
+            static PREVIOUS: Mutex<Option<Inputs>> = Mutex::new(None);
+            let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+            input = std::mem::replace(&mut *previous, input);
+        }
+        if velocity_pass {
+            // The title's present cadence is this frame's time: what the
+            // generator interpolates over. The velocity pass's own samples
+            // arrive irregularly (a present can carry none), so timing those
+            // gave 90-320 ms on a ~53 ms frame and the proxy repeated frames.
+            static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            static PRESENT_MS: Mutex<f32> = Mutex::new(0.0);
+            let now = std::time::Instant::now();
+            let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(previous) = *last {
+                let dt = (now - previous).as_secs_f32() * 1000.0;
+                if dt.is_finite() && (1.0..=1000.0).contains(&dt) {
+                    let mut ema = PRESENT_MS.lock().unwrap_or_else(|e| e.into_inner());
+                    *ema = if *ema <= 0.0 { dt } else { *ema * 0.75 + dt * 0.25 };
+                }
+            }
+            *last = Some(now);
+            let smoothed = *PRESENT_MS.lock().unwrap_or_else(|e| e.into_inner());
+            if smoothed > 0.0 && let Some(input) = input.as_mut() {
+                input.frame.frame_time_ms = smoothed;
+            }
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                tracing::info!(
+                    frame,
+                    age_ms = velocity::input_age_ms(),
+                    delayed = input_delay(),
+                    "FidelityFX frame generation: present's inputs"
+                );
+            }
+        }
         // A HUD-less colour is the frame shown, at its size.
         let hudless = hudless.filter(|h| {
             let d = velocity::hudless_description(h);
