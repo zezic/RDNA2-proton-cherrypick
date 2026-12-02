@@ -2,7 +2,8 @@
 //! `VICTORY_PANEL=compact`).
 //!
 //! Hotkeys (only while the game window has focus):
-//! - `F3` (tap): hide / show.
+//! - `F3` (tap): hide / show. A pad can too: **LB + RB + Back** (a TV's
+//!   Punktfunk client cannot send F3).
 //! - `Shift+F3`: toggle compact mode.
 //! - `F3` held + arrow key: move to the corner in that direction (no wrap-around).
 //! - `F3` held + `+`/`=` or `-` (main row or keypad): one size step up or down
@@ -33,6 +34,10 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ADD, VK_DOWN, VK_F3, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+};
+use windows_sys::Win32::UI::Input::XboxController::{
+    XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+    XINPUT_STATE, XInputGetState,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -250,6 +255,29 @@ fn apply(chord: Chord) {
     }
 }
 
+/// Whether the pad holds **LB + RB + Back**: the panel's toggle without a
+/// keyboard. A TV's Punktfunk client cannot send `F3`, so the pad carries it.
+fn gamepad_panel_chord() -> bool {
+    const CHORD: u16 =
+        XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK;
+    (0..4u32).any(|slot| {
+        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        // SAFETY: room for the state; an unplugged slot answers non-zero.
+        let connected = unsafe { XInputGetState(slot, &mut state) == 0 };
+        connected && (state.Gamepad.wButtons & CHORD) == CHORD
+    })
+}
+
+fn toggle_panel() {
+    let cur = mode_cell().load(Ordering::Relaxed);
+    if cur == MODE_HIDDEN {
+        unhide();
+    } else {
+        last_visible_cell().store(cur, Ordering::Relaxed);
+        mode_cell().store(MODE_HIDDEN, Ordering::Relaxed);
+    }
+}
+
 /// `F3` state between frames. A plain `F3` tap hides / shows on release, so
 /// that holding it for a chord does not also toggle the panel.
 #[derive(Default)]
@@ -257,6 +285,8 @@ struct Hotkeys {
     f3: bool,
     chorded: bool,
     held: u16,
+    /// The pad chord on the frame before, so a hold toggles once.
+    pad_chord: bool,
 }
 
 impl Hotkeys {
@@ -298,15 +328,16 @@ impl Hotkeys {
             self.chorded = true;
         }
         if !f3 && self.f3 && !self.chorded {
-            let cur = mode_cell().load(Ordering::Relaxed);
-            if cur == MODE_HIDDEN {
-                unhide();
-            } else {
-                last_visible_cell().store(cur, Ordering::Relaxed);
-                mode_cell().store(MODE_HIDDEN, Ordering::Relaxed);
-            }
+            toggle_panel();
         }
         self.f3 = f3;
+
+        // The pad's chord (`gamepad_panel_chord`): one toggle per hold.
+        let pad_chord = gamepad_panel_chord();
+        if pad_chord && !self.pad_chord {
+            toggle_panel();
+        }
+        self.pad_chord = pad_chord;
     }
 }
 
@@ -1168,7 +1199,7 @@ impl GdiSurface {
             c1 + 3,
             r(12) + 1,
             col_w,
-            "F3 hide  Shift+F3 compact",
+            "F3 or LB+RB+Back hide  Shift+F3 compact",
             COL_DIM,
         );
         self.text(
