@@ -145,6 +145,10 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// The same list in a file, one number a line (the one warm
+        /// process reads it; a command line cannot hold all of them).
+        #[arg(long, hide = true)]
+        these_file: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -250,7 +254,8 @@ fn main() -> Result<()> {
             again,
             used,
             these,
-        } => warm::run(jobs, limit, again, used, these),
+            these_file,
+        } => warm::run(jobs, limit, again, used, these, these_file),
         Command::Run {
             exe,
             unimplemented,

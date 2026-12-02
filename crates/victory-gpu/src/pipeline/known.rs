@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -618,6 +619,65 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// The same as [`make`], with `threads` workers sharing the catalogue and the
+/// list. The driver compiles pipelines on several threads already; a worker
+/// only takes the next unclaimed number, so a slow pipeline does not hold up
+/// the others and no process has to be started per batch.
+pub fn make_threads(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    each: impl Fn(usize, Option<(f64, bool)>) + Sync,
+) {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut entries = HashMap::new();
+    walk_pipelines(dir, |n, bytes| {
+        if wanted.contains(&n) {
+            entries.insert(n, bytes.to_vec());
+        }
+    });
+    let threads = threads.max(1).min(which.len().max(1));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+                    return;
+                };
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&n) = which.get(i) else {
+                        break;
+                    };
+                    let Some(entry) = entries.get(&n) else {
+                        continue;
+                    };
+                    each(n, None);
+                    let began = crate::clock::Instant::now();
+                    let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                    let mut read = |hash: &[u8; 32]| {
+                        let &(_, at, len) = places.get(hash)?;
+                        let mut bytes = vec![0; len as usize];
+                        file.seek(SeekFrom::Start(at)).ok()?;
+                        file.read_exact(&mut bytes).ok()?;
+                        Some(bytes)
+                    };
+                    let made = super::prepared::with(&key, || {
+                        parse(entry, &mut read)
+                            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                    })
+                    .is_some();
+                    each(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                }
+            });
+        }
+    });
 }
 
 #[allow(clippy::type_complexity)]

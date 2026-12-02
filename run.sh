@@ -2,9 +2,19 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play) ;;
-  *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
+  shaders|warm|warm-all|play) ;;
+  *) echo "usage: run.sh shaders|warm|warm-all|play [VAR=value...]"; exit 1;;
 esac
+# Wine's win32u makes its own Vulkan instance while D3D12CreateDevice asks for
+# adapters, and without a display connection that init deadlocks: the device is
+# never made (the host-device warning every 5 s). A run from a tty after a
+# reboot has no DISPLAY; take the headless session's, as tools/victory.sh does.
+if [ -z "${DISPLAY:-}" ] && [ -r "$HOME/.local/share/victory/headless.display" ]; then
+  export DISPLAY=$(cat "$HOME/.local/share/victory/headless.display")
+fi
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -r "$HOME/.local/share/victory/headless.wayland" ]; then
+  export WAYLAND_DISPLAY=$(cat "$HOME/.local/share/victory/headless.wayland")
+fi
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
   if [ -f "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
@@ -121,7 +131,8 @@ echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
 cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
-  warm) args=(warm --used);;
+  warm) args=(warm --used); if [ -n "${WARM_ARGS:-}" ]; then read -r -a warm_extra <<<"$WARM_ARGS"; args+=("${warm_extra[@]}"); fi;;
+  warm-all) args=(warm); if [ -n "${WARM_ARGS:-}" ]; then read -r -a warm_extra <<<"$WARM_ARGS"; args+=("${warm_extra[@]}"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \

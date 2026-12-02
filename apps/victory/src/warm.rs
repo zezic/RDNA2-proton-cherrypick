@@ -1,12 +1,11 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -43,10 +42,13 @@ pub fn run(
     again: bool,
     used: bool,
     these: Option<String>,
+    these_file: Option<PathBuf>,
 ) -> Result<()> {
     let dir = folder()?;
-    if let Some(these) = these {
-        return make(&dir, &these);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    if these.is_some() || these_file.is_some() {
+        return make(&dir, these.as_deref(), these_file.as_deref(), jobs);
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -107,10 +109,8 @@ pub fn run(
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} threads",
         keys.len(),
         native.as_ref().map_or_else(
             || keys
@@ -124,7 +124,6 @@ pub fn run(
         given_up.len(),
         all.len()
     );
-    let progress = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(
         std::fs::OpenOptions::new()
@@ -151,27 +150,21 @@ pub fn run(
             .append(true)
             .open(&refused_file)?,
     );
+    let reporter = Mutex::new(Reporter::new(all.len(), began));
     run_batches(
         &all,
         jobs,
-        start_worker,
+        |these| start_worker(&dir, these, jobs),
         |n, ms, there| {
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
             }
-            let mut state = lock(&state);
-            state.0.push(ms);
-            state.1 += usize::from(!there);
-            let count = state.0.len();
-            let elapsed = began.elapsed();
-            let timed = native.is_some() && {
-                let period = elapsed.as_secs() as usize / 3;
-                period > progress.fetch_max(period, Ordering::Relaxed)
-            };
-            if count.is_multiple_of(1000) || timed || native.is_some() && count == 1 {
-                println!("{count} of {}, {:.0} s", all.len(), elapsed.as_secs_f64());
+            {
+                let mut state = lock(&state);
+                state.0.push(ms);
+                state.1 += usize::from(!there);
             }
-            drop(state);
+            lock(&reporter).record(ms, there);
             if !there {
                 let _ = writeln!(lock(&refused_out), "{revision} {}", keys[n]);
             }
@@ -183,11 +176,14 @@ pub fn run(
             }
         },
         |n, why| {
+            lock(&reporter).note();
             println!("pipeline {n} {}: {why}", keys[n]);
             let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
             lock(&state).2 += 1;
+            lock(&reporter).crashed();
         },
     )?;
+    lock(&reporter).finish();
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| {
@@ -344,69 +340,242 @@ fn seed_compute(dir: &Path, game: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One line of progress: completion rate, a range for the ETA (the recent
+/// fast and the long-window rate), the per-pipeline p50/p90 and the counts.
+struct Reporter {
+    total: usize,
+    done: usize,
+    refused: usize,
+    bad: usize,
+    started: Instant,
+    recent: VecDeque<(Instant, f64)>,
+    last: Instant,
+    tty: bool,
+    line: bool,
+}
+
+impl Reporter {
+    fn new(total: usize, started: Instant) -> Self {
+        Self {
+            total,
+            done: 0,
+            refused: 0,
+            bad: 0,
+            started,
+            recent: VecDeque::new(),
+            last: Instant::now(),
+            tty: std::io::stdout().is_terminal(),
+            line: false,
+        }
+    }
+
+    fn record(&mut self, ms: f64, there: bool) {
+        self.done += 1;
+        self.refused += usize::from(!there);
+        let now = Instant::now();
+        self.recent.push_back((now, ms));
+        while let Some(&(at, _)) = self.recent.front() {
+            if now.duration_since(at) > Duration::from_secs(120) {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.done == self.total || now.duration_since(self.last) >= self.interval() {
+            self.print(now);
+        }
+    }
+
+    fn crashed(&mut self) {
+        self.bad += 1;
+        self.note();
+    }
+
+    fn note(&mut self) {
+        if self.tty && self.line {
+            println!();
+            self.line = false;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.print(Instant::now());
+        if self.tty {
+            println!();
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        if self.tty {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_secs(2)
+        }
+    }
+
+    fn rate(&self, window: Duration, now: Instant) -> Option<f64> {
+        let mut count = 0usize;
+        let mut first = None;
+        let mut last = None;
+        for &(at, _) in self.recent.iter().rev() {
+            if now.duration_since(at) > window {
+                break;
+            }
+            count += 1;
+            first = Some(at);
+            last = Some(at);
+        }
+        if count < 2 {
+            return None;
+        }
+        let span = last?.duration_since(first?).as_secs_f64();
+        (span > 0.0).then(|| count as f64 / span)
+    }
+
+    fn print(&mut self, now: Instant) {
+        self.last = now;
+        let remaining = self.total.saturating_sub(self.done);
+        let overall = (self.done > 0)
+            .then(|| self.done as f64 / self.started.elapsed().as_secs_f64().max(0.001));
+        let fast = self.rate(Duration::from_secs(10), now).or(overall);
+        let slow = self.rate(Duration::from_secs(120), now).or(overall);
+        let rate = slow.unwrap_or(0.0);
+        let eta = match (fast, slow) {
+            _ if remaining == 0 => "done".to_owned(),
+            (Some(fast), Some(slow)) if fast > 0.0 && slow > 0.0 => {
+                let a = remaining as f64 / fast;
+                let b = remaining as f64 / slow;
+                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                format!("{}–{}", span(a), span(b))
+            }
+            _ => "estimating".to_owned(),
+        };
+        let mut recent: Vec<f64> = self
+            .recent
+            .iter()
+            .filter(|(at, _)| now.duration_since(*at) <= Duration::from_secs(30))
+            .map(|(_, ms)| *ms)
+            .collect();
+        recent.sort_by(f64::total_cmp);
+        let at = |q: f64| {
+            recent
+                .get((recent.len() as f64 * q) as usize)
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let width = 24usize;
+        let filled = if self.total == 0 {
+            width
+        } else {
+            (self.done * width / self.total).min(width)
+        };
+        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(width - filled));
+        let pct = if self.total == 0 {
+            100.0
+        } else {
+            self.done as f64 * 100.0 / self.total as f64
+        };
+        let line = format!(
+            "[{bar}] {pct:5.1}% {}/{} | {rate:5.1}/s | ETA {eta} | p50 {:.0}ms p90 {:.0}ms | {} | refused {} bad {}",
+            self.done,
+            self.total,
+            at(0.5),
+            at(0.9),
+            span(self.started.elapsed().as_secs_f64()),
+            self.refused,
+            self.bad,
+        );
+        if self.tty {
+            print!("\r\x1b[K{line}");
+            let _ = std::io::stdout().flush();
+            self.line = true;
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
+fn span(seconds: f64) -> String {
+    let seconds = seconds.max(0.0).round() as u64;
+    if seconds >= 3600 {
+        format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60)
+    } else if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
 fn run_batches(
     all: &[usize],
-    jobs: usize,
-    start: impl Fn(&[usize]) -> Result<Child> + Sync,
-    each: impl Fn(usize, f64, bool) + Sync,
-    bad: impl Fn(usize, String) + Sync,
+    _jobs: usize,
+    start: impl Fn(&[usize]) -> Result<Child>,
+    each: impl Fn(usize, f64, bool),
+    bad: impl Fn(usize, String),
 ) -> Result<()> {
-    let chunks: Vec<&[usize]> = all.chunks(256).collect();
-    let next = AtomicUsize::new(0);
-    // Stop launching workers after a setup failure. In-flight workers can still report.
-    let failure = OnceLock::new();
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    let mut again = None;
-                    while !rest.is_empty() {
-                        if failure.get().is_some() {
-                            return;
-                        }
-                        let outcome = start(rest)
-                            .context("could not start warm worker")
-                            .and_then(|process| child(process, &each));
-                        match outcome {
-                            Ok(Some((made, why))) => {
-                                let remaining = &rest[made.min(rest.len())..];
-                                let Some((&n, after)) = remaining.split_first() else {
-                                    break;
-                                };
-                                if again == Some(n) {
-                                    bad(n, why);
-                                    rest = after;
-                                } else {
-                                    again = Some(n);
-                                    rest = remaining;
-                                }
-                            }
-                            Ok(None) => break,
-                            Err(error) => {
-                                let _ = failure.set(error);
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
+    let mut pending: Vec<usize> = all.to_vec();
+    let mut done: HashSet<usize> = HashSet::new();
+    let mut attempts: HashMap<usize, usize> = HashMap::new();
+    while !pending.is_empty() {
+        let process = start(&pending).context("could not start warm worker")?;
+        let outcome = child(process, &each)?;
+        let Some((active, why)) = outcome else {
+            // The one process finished: every entry it was given was reported
+            // (made or refused), so there is nothing left to retry.
+            break;
+        };
+        let remaining: Vec<usize> = pending
+            .iter()
+            .copied()
+            .filter(|n| !done.contains(n))
+            .collect();
+        if remaining.is_empty() {
+            break;
         }
-    });
-    failure.into_inner().map_or(Ok(()), Err)
+        // A thread that was inside a compile when the process ended (or was
+        // stopped for no progress) is the one that killed it. With several
+        // threads it may not be the first remaining entry, so use the active
+        // set when it is there.
+        let suspect = active
+            .into_iter()
+            .find(|n| remaining.contains(n))
+            .or_else(|| remaining.first().copied());
+        if let Some(n) = suspect {
+            let runs = attempts.entry(n).or_insert(0);
+            *runs += 1;
+            if *runs >= REFUSED_RUNS {
+                bad(n, why);
+                done.insert(n);
+            }
+        }
+        pending.retain(|n| !done.contains(n));
+    }
+    Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn start_worker(these: &[usize]) -> Result<Child> {
+fn start_worker(dir: &Path, these: &[usize], jobs: usize) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
-    let list: Vec<String> = these.iter().map(usize::to_string).collect();
+    // One process for the whole remaining list: a Windows command line cannot
+    // hold 94k numbers, so the list goes through a file beside the catalogue.
+    let list_path = dir.join("warm-these.txt");
+    {
+        let mut list = std::fs::File::create(&list_path).context("could not write warm list")?;
+        for n in these {
+            writeln!(list, "{n}").context("could not write warm list")?;
+        }
+    }
     Command::new(&exe)
-        .args(["warm", "--these", &list.join(",")])
+        .arg("warm")
+        .arg("--these-file")
+        .arg(&list_path)
+        .arg("--jobs")
+        .arg(jobs.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -422,7 +591,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 fn checkpoint_worker(
     mut worker: Child,
     mut each: impl FnMut(usize, f64, bool),
-) -> Result<Option<(usize, String)>> {
+) -> Result<Option<(Vec<usize>, String)>> {
     use std::ffi::c_void;
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
@@ -443,7 +612,7 @@ fn checkpoint_worker(
         .context("warm worker stdout unavailable")?;
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
-    let mut made = 0;
+    let mut active: HashSet<usize> = HashSet::new();
     let mut last = Instant::now();
     let mut status = None;
     loop {
@@ -471,6 +640,9 @@ fn checkpoint_worker(
                     let mut words = record.split_ascii_whitespace();
                     match words.next() {
                         Some("at") => {
+                            if let Some(index) = words.next().and_then(|v| v.parse().ok()) {
+                                active.insert(index);
+                            }
                             last = Instant::now();
                         }
                         Some("made") => {
@@ -479,8 +651,8 @@ fn checkpoint_worker(
                                 words.next().and_then(|v| v.parse().ok()),
                                 words.next(),
                             ) {
+                                active.remove(&index);
                                 each(index, ms, valid == "1");
-                                made += 1;
                                 last = Instant::now();
                             }
                         }
@@ -492,7 +664,8 @@ fn checkpoint_worker(
         } else if let Some(exit) = status {
             // Checked for buffered reports again *after* observing exit.
             let exit: std::process::ExitStatus = exit;
-            return Ok((!exit.success()).then(|| (made, exit.to_string())));
+            return Ok((!exit.success())
+                .then(|| (active.into_iter().collect(), exit.to_string())));
         } else if let Some(exit) = worker.try_wait()? {
             status = Some(exit);
             continue;
@@ -506,30 +679,44 @@ fn checkpoint_worker(
                 worker.kill().context("stopping unresponsive warm worker")?;
             }
             return Ok(Some((
-                made,
+                active.into_iter().collect(),
                 format!("unresponsive for {} s", LONGEST.as_secs()),
             )));
         }
     }
 }
 
-/// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(process: Child, each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+/// On abnormal exit, return the compiles that were in flight and the exit reason.
+fn child(
+    process: Child,
+    each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(Vec<usize>, String)>> {
     checkpoint_worker(process, each)
 }
 
 /// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
-    let these: Vec<usize> = these
-        .split(',')
-        .map(|n| n.parse().context("--these"))
-        .collect::<Result<_>>()?;
+fn make(dir: &Path, these: Option<&str>, these_file: Option<&Path>, jobs: usize) -> Result<()> {
+    let these: Vec<usize> = match these_file {
+        Some(path) => std::fs::read_to_string(path)
+            .context("--these-file")?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().parse().context("--these-file"))
+            .collect::<Result<_>>()?,
+        None => these
+            .unwrap_or_default()
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(|n| n.parse().context("--these"))
+            .collect::<Result<_>>()?,
+    };
     victory_loader::log_crashes_to(dir.join("warm-crashes.log"));
     victory_loader::end_on_crash();
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
-    let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let out = Mutex::new(std::io::stdout());
+    known::make_threads(dir, &these, jobs, |n, came| {
+        let mut out = lock(&out);
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -540,7 +727,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         }
     });
     // Without what a run's end does (nothing to save, the host's threads).
-    let _ = out.flush();
+    let _ = lock(&out).flush();
     std::process::exit(0)
 }
 
