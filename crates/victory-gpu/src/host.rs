@@ -8189,9 +8189,14 @@ impl Host {
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
             let buffers = if crate::framegen::enabled() { buffers_with_framegen() } else { BUFFERS };
+            let flags = if crate::framegen::wait_latency() {
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers, width, height, format, flags)
             };
             match resized {
                 Ok(()) => {
@@ -8237,6 +8242,19 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
+            // `VICTORY_FG_WAIT_LATENCY=1`: the proxy's own frame latency handle,
+            // waited on before this present replaces a queued image's content.
+            if let Some(event) = p.framegen.as_ref().and_then(|fg| fg.latency_event())
+                && WaitForSingleObject(event, 200) != WAIT_OBJECT_0
+            {
+                static LOGGED: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    tracing::warn!(
+                        "FidelityFX frame generation: the frame latency wait timed out (VICTORY_FG_WAIT_LATENCY=1)"
+                    );
+                }
+            }
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             // `VICTORY_FG_CHECK=1`: the proxy must hand out the next buffer in
             // rotation. Anything else is a buffer that already holds content
@@ -8265,6 +8283,7 @@ impl Host {
             // kept until nothing in the air can use it.
             // `VICTORY_FRAMEGEN_AHEAD=0`: from the one list, at once.
             let read_now = read_now || p.framegen.is_some() && crate::framegen::present_at_once();
+            let read_now = read_now || present_sync();
             let slot = if !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead
@@ -8574,6 +8593,15 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                // `VICTORY_FG_WAIT_LATENCY=1`: what other frame-generation
+                // integrations use to bound the present queue: the swap chain
+                // gives a waitable object, waited on before a back buffer is
+                // written again. The proxy passes the flag to its swap chain.
+                Flags: if crate::framegen::wait_latency() {
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let (swap_chain, framegen) = match crate::framegen::enabled()
@@ -9630,6 +9658,21 @@ fn buffers_with_framegen() -> u32 {
 fn fg_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_FG_SETTLE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_PRESENT_SYNC=1`: the present's copy is a waited submission, not
+/// one sent ahead (a `VICTORY_FG_MARK` capture showing an older present than
+/// the one asked for is this copy not landing before `Present`; a diagnostic,
+/// it waits for the card every present).
+fn present_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PRESENT_SYNC").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("every present's copy is waited for (VICTORY_PRESENT_SYNC=1)");
+        }
+        on
+    })
 }
 
 /// (`VICTORY_CP_JOIN_SUBMITS=1`, off) The parts of a joined submission go to

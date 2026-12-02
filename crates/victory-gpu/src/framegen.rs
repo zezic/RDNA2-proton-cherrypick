@@ -40,8 +40,11 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4,
+};
 use windows::core::Interface;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
@@ -241,6 +244,27 @@ impl PacingTuning {
 fn fence_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_FG_FENCE_WAIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_FG_LATENCY=<n>`: the proxy swap chain's maximum queued presents
+/// (1-4). Without it the SDK's present queue can run 7-10 app frames deep at a
+/// low frame rate, and the present callback's `currentBackBuffer` is that old:
+/// the real frame then steps backwards by that much.
+fn frame_latency() -> Option<u32> {
+    static ON: OnceLock<Option<u32>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let n = std::env::var("VICTORY_FG_LATENCY").ok()?.trim().parse::<u32>().ok()?;
+        let n = n.clamp(1, 4);
+        tracing::info!(n, "FidelityFX frame generation: swap chain frame latency (VICTORY_FG_LATENCY)");
+        Some(n)
+    })
+}
+
+/// `VICTORY_FG_WAIT_LATENCY=1`: wait on the proxy swap chain's frame latency
+/// object before writing a back buffer again (see [`Presentation::latency_event`]).
+pub(crate) fn wait_latency() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_WAIT_LATENCY").is_ok_and(|v| v.trim() == "1"))
 }
 
 #[repr(C)]
@@ -819,6 +843,8 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
         TOTAL_GENERATED.fetch_add(u64::from(count), Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::GeneratedFrames, u64::from(count));
     } else {
         g.error.store(code, Ordering::Relaxed);
     }
@@ -840,18 +866,50 @@ fn d3d_state(state: u32) -> u32 {
 }
 
 /// A barcode read back from what a composite copied: its frame id, whether
-/// it was a generated frame, and the `(present, buffer)` bar it held.
+/// it was a generated frame, which side of the copy it came from (the
+/// source or the output), and the `(present, buffer)` bar it held.
 static READS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static READ_RING: Mutex<Option<Vec<ID3D12Resource>>> = Mutex::new(None);
-static READ_ENTRIES: Mutex<Vec<(u64, bool, usize)>> = Mutex::new(Vec::new());
+static READ_ENTRIES: Mutex<Vec<(u64, bool, usize, bool)>> = Mutex::new(Vec::new());
 static READ_NEXT: AtomicU32 = AtomicU32::new(0);
-const READ_SLOTS: usize = 16;
+/// Two bars are read per present (source and output); leave room for the
+/// proxy's queue so a slot is not overwritten before it is mapped.
+const READ_SLOTS: usize = 32;
+/// The bars of a frame's generated and real callback, to compare them
+/// (`VICTORY_FG_ORDER_CHECK=1`): `(frame_id, real present, generated present)`.
+static ORDER_PAIRS: Mutex<Vec<(u64, Option<u32>, Option<u32>)>> = Mutex::new(Vec::new());
+/// The newest real bar seen, for "a real frame went backwards".
+static ORDER_LAST_REAL: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// `VICTORY_FG_ORDER_CHECK=1`: panic when the bars say the proxy's frames
+/// went backwards — a real and a generated frame of one `frame_id` carrying
+/// different present numbers, or a real present lower than one already
+/// shown. The marker is the metadata; the message names the two numbers.
+fn order_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FG_ORDER_CHECK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: marker order is checked, a backwards frame panics (VICTORY_FG_ORDER_CHECK=1)");
+        }
+        on
+    })
+}
 const BAR_X: u32 = 1816;
 const BAR_Y: u32 = 8;
 
 /// Copies the bar of `source` (in copy-source state, in `list`) into a
 /// readback slot for `frame_id` (diagnostic, `VICTORY_FG_TRACE_PRESENTS`).
-unsafe fn note_bar(device: *mut c_void, list: *mut c_void, source: &ID3D12Resource, frame_id: u64, generated: bool) {
+/// `output` says whether this is the copy's destination (what the proxy
+/// presents) rather than its source.
+unsafe fn note_bar(
+    device: *mut c_void,
+    list: *mut c_void,
+    source: &ID3D12Resource,
+    frame_id: u64,
+    generated: bool,
+    output: bool,
+) {
     if device.is_null() || list.is_null() {
         return;
     }
@@ -941,7 +999,10 @@ unsafe fn note_bar(device: *mut c_void, list: *mut c_void, source: &ID3D12Resour
         list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&boxed));
         std::mem::forget(list);
     }
-    READ_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).push((frame_id, generated, slot));
+    READ_ENTRIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((frame_id, generated, slot, output));
 }
 
 /// Drains the bars read back in the present callbacks (`VICTORY_FG_TRACE_PRESENTS`).
@@ -958,7 +1019,7 @@ pub(crate) fn drain_bars() {
         entries.clear();
         return;
     };
-    for (frame_id, generated, slot) in entries.drain(..) {
+    for (frame_id, generated, slot, output) in entries.drain(..) {
         let mut data = std::ptr::null_mut();
         // SAFETY: the copies ran presents ago; the mapping spans the bar.
         let bar = unsafe {
@@ -988,10 +1049,53 @@ pub(crate) fn drain_bars() {
         unsafe { ring[slot].Unmap(0, None) };
         match bar {
             Some((present, buffer)) => {
-                tracing::info!(frame_id, generated, present, buffer, "FidelityFX frame generation: copied bar");
+                tracing::info!(frame_id, generated, output, present, buffer, "FidelityFX frame generation: copied bar");
+                // The bar is the frame's metadata: the source's copy says which
+                // present it holds (`output=false`; the destination was just
+                // verified to match it).
+                if !output && order_check() {
+                    check_order(frame_id, generated, present);
+                }
             }
-            None => tracing::info!(frame_id, generated, "FidelityFX frame generation: copied bar not mapped"),
+            None => tracing::info!(frame_id, generated, output, "FidelityFX frame generation: copied bar not mapped"),
         }
+    }
+}
+
+/// [`order_check`]: panics when `present` says the proxy went backwards.
+fn check_order(frame_id: u64, generated: bool, present: u32) {
+    if !generated {
+        let last = ORDER_LAST_REAL.load(Ordering::Relaxed);
+        if last != u32::MAX && present < last {
+            panic!(
+                "FidelityFX frame generation: a real frame went backwards: present {present} after {last} (frame_id {frame_id}); the display would show an older frame"
+            );
+        }
+        ORDER_LAST_REAL.store(present, Ordering::Relaxed);
+    }
+    let mut pairs = ORDER_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pairs.iter().position(|p| p.0 == frame_id);
+    let entry = match at {
+        Some(i) => &mut pairs[i],
+        None => {
+            pairs.push((frame_id, None, None));
+            pairs.last_mut().unwrap()
+        }
+    };
+    if generated {
+        entry.2 = Some(present);
+    } else {
+        entry.1 = Some(present);
+    }
+    if let (Some(real), Some(made)) = (entry.1, entry.2)
+        && real != made
+    {
+        panic!(
+            "FidelityFX frame generation: frame {frame_id} carries present {made} generated but {real} real; a frame went backwards"
+        );
+    }
+    if pairs.len() > 64 {
+        pairs.remove(0);
     }
 }
 
@@ -1043,13 +1147,31 @@ unsafe extern "C" fn present(desc: *mut Present, _user: *mut c_void) -> u32 {
         if crate::host::fg_trace_presents() {
             let device = unsafe { (*desc).device };
             let raw = std::mem::transmute_copy::<ID3D12GraphicsCommandList, *mut c_void>(&list);
-            note_bar(device, raw, &source, frame_id, generated);
+            note_bar(device, raw, &source, frame_id, generated, false);
         }
         list.CopyResource(&output, &source);
-        list.ResourceBarrier(&[
-            crate::host::transition(&source, D3D12_RESOURCE_STATE_COPY_SOURCE, src_before),
-            crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, dst_before),
-        ]);
+        if crate::host::fg_trace_presents() {
+            // The bar from the copy's destination too: this is the resource
+            // the proxy presents. If the source matches the present number
+            // but the output does not, the copy itself is what goes stale.
+            let device = unsafe { (*desc).device };
+            let raw = std::mem::transmute_copy::<ID3D12GraphicsCommandList, *mut c_void>(&list);
+            list.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            note_bar(device, raw, &output, frame_id, generated, true);
+            list.ResourceBarrier(&[
+                crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, dst_before),
+                crate::host::transition(&source, D3D12_RESOURCE_STATE_COPY_SOURCE, src_before),
+            ]);
+        } else {
+            list.ResourceBarrier(&[
+                crate::host::transition(&source, D3D12_RESOURCE_STATE_COPY_SOURCE, src_before),
+                crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, dst_before),
+            ]);
+        }
     }
     // The references came from `from_raw` without a reference of ours: the
     // proxy owns them, so they are not released here.
@@ -1108,6 +1230,11 @@ pub(crate) struct Presentation {
     /// render target, which leaves the back buffer with the barrier a plain
     /// copy path does not (the DXGI blit then reads the copy's writes).
     ui: Option<(ID3D12Resource, [u32; 2])>,
+    /// `VICTORY_FG_WAIT_LATENCY=1`: the proxy swap chain's frame latency
+    /// handle, waited on before a back buffer is written again. Without it the
+    /// presents queue 7-10 app frames deep and a present's source is that old
+    /// (the present callback's `currentBackBuffer`, `VICTORY_FG_MARK`).
+    latency_event: Option<HANDLE>,
     /// Frame generation is on for what the title shows (it has the inputs),
     /// so every present through the proxy goes at the display's sync
     /// interval: a change of interval makes Wine's Direct3D 12 swap chain
@@ -1116,6 +1243,16 @@ pub(crate) struct Presentation {
     /// handful a 20 s window with the interval changing every few presents,
     /// none with one interval throughout).
     paced: bool,
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        if let Some(event) = self.latency_event.take() {
+            // SAFETY: a handle from GetFrameLatencyWaitableObject, ours to
+            // close; the swap chain outlives the presenter's drop.
+            let _ = unsafe { CloseHandle(event) };
+        }
+    }
 }
 
 impl Presentation {
@@ -1157,6 +1294,38 @@ impl Presentation {
         tracing::info!(provider = proxy.provider(), "FidelityFX frame generation: proxy swap chain");
         // SAFETY: a live proxy swap chain.
         let base_count = unsafe { swap_chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
+        if let Some(latency) = frame_latency().or_else(|| wait_latency().then_some(1))
+            && let Ok(chain2) = swap_chain.cast::<IDXGISwapChain2>()
+        {
+            // SAFETY: a live swap chain and a valid latency.
+            let result = unsafe { chain2.SetMaximumFrameLatency(latency) };
+            tracing::info!(
+                latency,
+                error = ?result.err(),
+                "FidelityFX frame generation: swap chain frame latency set"
+            );
+        }
+        let latency_event = if wait_latency() {
+            match swap_chain.cast::<IDXGISwapChain2>() {
+                Ok(chain2) => {
+                    // SAFETY: a live proxy swap chain.
+                    let event = unsafe { chain2.GetFrameLatencyWaitableObject() };
+                    if event.is_invalid() {
+                        tracing::warn!("FidelityFX frame generation: no frame latency waitable object; not waiting (VICTORY_FG_WAIT_LATENCY=1)");
+                        None
+                    } else {
+                        tracing::info!("FidelityFX frame generation: waiting on the frame latency object before a present (VICTORY_FG_WAIT_LATENCY=1)");
+                        Some(event)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "FidelityFX frame generation: no IDXGISwapChain2 for the frame latency wait (VICTORY_FG_WAIT_LATENCY=1)");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if fence_waits() {
             let code = proxy.pace(true);
             tracing::info!(
@@ -1185,6 +1354,7 @@ impl Presentation {
                 last_inputs: None,
                 paced: false,
                 ui: None,
+                latency_event,
             },
         ))
     }
@@ -1193,6 +1363,12 @@ impl Presentation {
     /// (frame generation on for what the title shows, and not paused).
     pub(crate) fn paced(&self) -> bool {
         self.paced && !paused()
+    }
+
+    /// The proxy swap chain's frame latency handle
+    /// (`VICTORY_FG_WAIT_LATENCY=1`), waited on before a present.
+    pub(crate) fn latency_event(&self) -> Option<HANDLE> {
+        self.latency_event
     }
 
     /// Sets [`Presentation::paced`], saying when it changes (each change is a
@@ -1386,8 +1562,12 @@ impl Presentation {
         // Otherwise it cannot be shown before the next real frame and would
         // either be a wasted dispatch or (as measured) a backwards step.
         let presented = unsafe { chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
+        // In app frames, not queued images: the proxy presents one image for a
+        // present whose generated frame it declined, so `queued_images` (two a
+        // generated present) overcounts and the backlog never drains. Each app
+        // present must have one image presented; more only helps.
         let done = presented.saturating_sub(self.base_count);
-        let backlog = self.queued_images.saturating_sub(done);
+        let backlog = self.presents.saturating_sub(done);
         if guard() && (!gpu_ready || backlog >= 2) {
             if !gpu_ready {
                 self.skipped_gpu_busy += 1;
@@ -1418,6 +1598,16 @@ impl Presentation {
             Some(input) => (Some(input), None, false),
             None => (velocity::take(), velocity::take_hudless(), true),
         };
+        // No fresh record since the last present: the newest depth and motion
+        // are still the frame's (the title's velocity pass arrives on its own
+        // schedule), so reuse them. Turning generation off here made every
+        // other present real-only (measured: one≈two in the proxy's
+        // presents), which leaves held real frames to shuffle.
+        if input.is_some() {
+            self.last_inputs = input.clone();
+        } else {
+            input = self.last_inputs.clone();
+        }
         if input_delay() {
             static PREVIOUS: Mutex<Option<Inputs>> = Mutex::new(None);
             let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1593,10 +1783,10 @@ impl Presentation {
         }
         self.generator = None;
         self.key = Some(key);
-        self.next_id = 0;
         self.continuous = 0;
         // SAFETY: the proxy swap chain is live; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
+        self.next_id = 0;
         let (screen, render, flags) = key;
         let mut backend = BackendDx12 { header: header(BACKEND_DX12), device: device.as_raw() };
         let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: (4 << 22) | 2 };
@@ -1628,22 +1818,34 @@ impl Presentation {
     /// for so far (`VICTORY_FG_WAIT_PRESENTS=1`): the app does not run ahead of
     /// the images it scheduled, so no back buffer is written while an earlier
     /// image is still to be presented.
-    pub(crate) fn wait_presented(&self, chain: &IDXGISwapChain3) {
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("VICTORY_FG_WAIT_PRESENTS").is_ok_and(|v| v.trim() == "1")) {
+    pub(crate) fn wait_presented(&self, _chain: &IDXGISwapChain3) {
+        // On by default (off with `VICTORY_FG_WAIT_PRESENTS=0`).
+        //
+        // `SWAPCHAIN_WAIT` drains the provider's own pacer, not the DXGI
+        // present count (which caught nothing). `dispatchInterpolationCommands`
+        // takes `replacementSwapBuffers[GetCurrentBackBufferIndex()]` at
+        // dispatch time: while the pacer has presents scheduled, that index has
+        // advanced past the image the app wrote, and the callback's
+        // `currentBackBuffer` is an old image (the bar 7-10 presents back, and
+        // the carried-over real frame is the backjump). Waiting on the pacer
+        // keeps the index on the frame the app just wrote: measured
+        // `VICTORY_FG_MARK`, 0 real-source reversals in 1,304 reals over 91 s,
+        // against 48-89 before.
+        if std::env::var("VICTORY_FG_WAIT_PRESENTS").is_ok_and(|v| v.trim() == "0") {
             return;
         }
-        let want = self.base_count.saturating_add(self.queued_images);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        loop {
-            // SAFETY: a live proxy swap chain.
-            let _ = unsafe { chain.GetLastPresentCount() };
-            // SAFETY: as above.
-            let now = unsafe { chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
-            if now >= want || std::time::Instant::now() > deadline {
-                return;
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| tracing::info!("FidelityFX frame generation: the pacer is drained before the next present (VICTORY_FG_WAIT_PRESENTS=0 turns it off)"));
+        let code = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+        if code != OK {
+            static LOGGED: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: the proxy's present wait failed (VICTORY_FG_WAIT_PRESENTS=1)"
+                );
             }
-            std::hint::spin_loop();
         }
     }
 
