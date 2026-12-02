@@ -33,6 +33,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_BOX,
     ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
@@ -67,7 +69,15 @@ const SWAPCHAIN_VERSION: u64 = 0x3000b;
 const SWAPCHAIN_KEY_VALUE: u64 = 0x30008;
 /// `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`.
 const KEY_FRAME_PACING: u64 = 2;
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12`
+/// and `FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA`.
+const SWAPCHAIN_REGISTER_UI: u64 = 0x30002;
+const UI_PREMULTIPLIED: u32 = 1 << 0;
+/// `FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ`.
+const FFX_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 const RGBA8_UNORM: u32 = 10;
+/// FidelityFX's 2D texture dimension.
+const TEXTURE_2D: u32 = 2;
 /// Display-resolution motion vectors, motion-vector jitter cancellation,
 /// inverted depth, and infinite depth. The upscale HDR flag is separate.
 const MOTION_DEPTH_FLAGS: u32 = 0b11110;
@@ -158,6 +168,13 @@ struct Configure {
     only_generated: bool,
     rect: [i32; 4],
     id: u64,
+}
+
+#[repr(C)]
+struct RegisterUi {
+    header: Header,
+    ui: Resource,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -306,6 +323,9 @@ const _: () = {
     assert!(offset_of!(PacingTuning, allow_hybrid_spin) == 8);
     assert!(offset_of!(PacingTuning, hybrid_spin_time) == 12);
     assert!(offset_of!(PacingTuning, allow_wait_for_single_object_on_fence) == 16);
+    assert!(size_of::<RegisterUi>() == 72);
+    assert!(offset_of!(RegisterUi, ui) == 16);
+    assert!(offset_of!(RegisterUi, flags) == 64);
     assert!(size_of::<PacingTuning>() == 20);
     assert!(offset_of!(Configure, generate_callback) == 40);
     assert!(offset_of!(Configure, generate_user) == 48);
@@ -518,6 +538,26 @@ impl Context {
 
     fn configure(&self, desc: &mut Configure) -> u32 {
         // SAFETY: our context and the matching description.
+        unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
+    }
+
+    /// The proxy's UI resource: a texture it composites over every frame it
+    /// shows (the UI composition pass writes the output as a render target,
+    /// which leaves it with the barrier a transfer-copy path skips).
+    fn register_ui(&self, ui: Option<&ID3D12Resource>, size: [u32; 2]) -> u32 {
+        let mut desc = RegisterUi {
+            header: header(SWAPCHAIN_REGISTER_UI),
+            ui: match ui {
+                Some(t) => Resource {
+                    resource: t.as_raw(),
+                    description: [TEXTURE_2D, RGBA8_UNORM, size[0], size[1], 1, 1, 0, 0],
+                    state: FFX_PIXEL_COMPUTE_READ,
+                },
+                None => Resource { resource: null_mut(), description: [0; 8], state: 0 },
+            },
+            flags: UI_PREMULTIPLIED,
+        };
+        // SAFETY: the proxy's context and the matching description.
         unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
     }
 
@@ -1056,6 +1096,11 @@ pub(crate) struct Presentation {
     /// Presents skipped by the late-frame guard, and why.
     skipped_backlog: u64,
     skipped_gpu_busy: u64,
+    /// A fully transparent UI resource for the proxy (`VICTORY_FG_UI=0`:
+    /// none): with one, its composition pass writes every frame it shows as a
+    /// render target, which leaves the back buffer with the barrier a plain
+    /// copy path does not (the DXGI blit then reads the copy's writes).
+    ui: Option<(ID3D12Resource, [u32; 2])>,
     /// Frame generation is on for what the title shows (it has the inputs),
     /// so every present through the proxy goes at the display's sync
     /// interval: a change of interval makes Wine's Direct3D 12 swap chain
@@ -1131,6 +1176,7 @@ impl Presentation {
                 skipped_backlog: 0,
                 skipped_gpu_busy: 0,
                 paced: false,
+                ui: None,
             },
         ))
     }
@@ -1421,6 +1467,19 @@ impl Presentation {
             self.renew(chain, device, key);
         }
         let Some(g) = &self.generator else { return false };
+        if ui_resource() && self.ui.as_ref().is_none_or(|(_, size)| *size != display) {
+            match transparent_ui(device, display) {
+                Some(texture) => {
+                    self.ui = Some((texture, display));
+                    if let Some((texture, _)) = &self.ui {
+                        let code = self.proxy.register_ui(Some(texture), display);
+                        let screen = display;
+                        tracing::info!(code, size = ?screen, "FidelityFX frame generation: transparent UI resource registered");
+                    }
+                }
+                None => tracing::warn!("FidelityFX frame generation: no transparent UI resource"),
+            }
+        }
         let code = g.context.configure(&mut self.config(chain, true, display, hudless.as_deref()));
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
@@ -1600,6 +1659,57 @@ impl Presentation {
             self.logged = true;
         }
     }
+}
+
+/// `VICTORY_FG_UI=1`: register a transparent UI resource, so the proxy draws
+/// every frame it shows (its UI composition pass) instead of copying it. Its
+/// frames then end in a render-target state, whose transition to PRESENT is a
+/// barrier the DXGI blit's copy path does not get; the step-backs were the
+/// same with it (measured), so it is off unless asked for.
+fn ui_resource() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_UI").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A transparent RGBA8 texture of `size` for the proxy's UI composition.
+fn transparent_ui(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a card texture, in the state the proxy reads
+    // it in (committed memory comes zeroed: transparent).
+    let made = unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            crate::host::not_resident(),
+            &desc,
+            D3D12_RESOURCE_STATES((D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as i32),
+            None,
+            &mut texture,
+        )
+    };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, ?size, "FidelityFX frame generation: no transparent UI texture");
+        return None;
+    }
+    let texture = texture?;
+    let _ = crate::host::resident(&texture);
+    Some(texture)
 }
 
 /// `copy` as frame generation reads it (compute read), moved there in
