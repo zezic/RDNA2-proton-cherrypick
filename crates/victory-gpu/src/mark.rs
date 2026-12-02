@@ -79,18 +79,19 @@ impl Marker {
         Some(Self { uploads, grey, pitch, turn: 0, size })
     }
 
-    /// Writes `number` into the next upload buffer as its patches and hands
-    /// back the buffer to copy from.
+    /// Writes `number` and the back buffer's index into the next upload buffer
+    /// as its patches and hands back the buffer to copy from.
     ///
-    /// The number is scrambled with an odd multiplier (`0x3779b1`, inverted by
-    /// `0x8b2f51` mod 2^24), so that consecutive presents differ in half
-    /// their bits: a patch pattern that is not a present's number is a mix,
-    /// and a full pattern that decodes to an older present is that present's
-    /// image, not a blend of two.
-    fn fill(&mut self, number: u64) -> (ID3D12Resource, *mut u8) {
+    /// `(number, index)` is scrambled with an odd multiplier (`0x3779b1`,
+    /// inverted by `0x8b2f51` mod 2^24), so that consecutive presents differ
+    /// in half their bits: a patch pattern that is not a present's number is a
+    /// mix, and a full pattern that decodes to an older present is that
+    /// present's image, not a blend of two.
+    fn fill(&mut self, number: u64, buffer: u32) -> (ID3D12Resource, *mut u8) {
         let (texture, bytes) = &self.uploads[self.turn];
         self.turn = (self.turn + 1) % self.uploads.len();
-        let patterned = (number as u32).wrapping_mul(0x0037_79b1) & 0x00ff_ffff;
+        let tagged = ((number as u32 & 0x003f_ffff) << 2) | (buffer & 3);
+        let patterned = tagged.wrapping_mul(0x0037_79b1) & 0x00ff_ffff;
         // SAFETY: a mapped upload buffer of `size` bytes this ring owns.
         let pixels = unsafe { std::slice::from_raw_parts_mut(*bytes, self.size as usize) };
         pixels.fill(0);
@@ -108,9 +109,17 @@ impl Marker {
     }
 }
 
-/// Draws present `frame`'s number onto `back` (in the copy-destination state,
-/// as the panel and the menu leave it), in the list that is about to be sent.
-pub(crate) fn draw(host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), frame: u64) {
+/// Draws present `frame`'s number and the index of `back` onto it (in the
+/// copy-destination state, as the panel and the menu leave it), in the list
+/// that is about to be sent.
+pub(crate) fn draw(
+    host: &Host,
+    list: &HostList,
+    back: &ID3D12Resource,
+    (width, height): (u32, u32),
+    frame: u64,
+    buffer: u32,
+) {
     if !wanted() || width < WIDTH + MARGIN * 2 || height < HEIGHT + MARGIN * 2 {
         return;
     }
@@ -125,7 +134,7 @@ pub(crate) fn draw(host: &Host, list: &HostList, back: &ID3D12Resource, (width, 
             held.insert(marker)
         }
     };
-    let (source, _) = marker.fill(frame & 0x00ff_ffff);
+    let (source, _) = marker.fill(frame, buffer);
     let src = D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: the same 8 bytes a live ID3D12Resource is; the location is
         // only read by the copy below.

@@ -8224,6 +8224,9 @@ impl Host {
                 }
             }
         }
+        if p.framegen.is_some() {
+            crate::framegen::drain_bars();
+        }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -8413,7 +8416,7 @@ impl Host {
             p.menu.draw(self, copy, &back, (width, height), format);
             // `VICTORY_FG_MARK=1`: the present's number in the corner, after
             // the HUD-less copy of the scene, so it is UI to the generator.
-            crate::mark::draw(self, copy, &back, (width, height), frame);
+            crate::mark::draw(self, copy, &back, (width, height), frame, index);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -8494,10 +8497,14 @@ impl Host {
             // one's.
             let shown = traced.then(|| unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(0));
             let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
+            if let Some(fg) = &p.framegen {
+                fg.wait_presented(&p.swap_chain);
+            }
             if let Some(shown) = shown {
                 tracing::info!(
                     frame,
                     buffer = index,
+                    back = back.as_raw() as usize,
                     generated,
                     sync,
                     shown,
@@ -9585,7 +9592,7 @@ fn fg_sync0() -> bool {
 /// `VICTORY_FG_TRACE_PRESENTS=1`: log every present through the proxy with the
 /// back buffer it wrote and how many images it had shown (for correlating a
 /// `VICTORY_FG_MARK` capture with the presents).
-fn fg_trace_presents() -> bool {
+pub(crate) fn fg_trace_presents() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("VICTORY_FG_TRACE_PRESENTS").is_ok_and(|v| v.trim() == "1");

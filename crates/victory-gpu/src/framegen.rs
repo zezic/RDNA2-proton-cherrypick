@@ -27,7 +27,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, ID3D12CommandQueue, ID3D12Device};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_BOX,
+    ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::Interface;
@@ -177,14 +186,34 @@ impl PacingTuning {
     /// instead of spinning (under Wine each turn of that spin is a system
     /// call: about one core of the CPU went to it). The pacing itself
     /// still spins: the shown frames keep their timing.
-    const fn with_fence_waits(on: bool) -> Self {
-        Self {
-            safety_margin_ms: 0.1,
-            variance_factor: 0.1,
+    ///
+    /// `VICTORY_FG_PACING_VARIANCE` (the SDK's 0.1) and
+    /// `VICTORY_FG_PACING_MARGIN_MS` (0.1) change the pacing: the SDK spaces
+    /// the generated frame from the real one by `average * 0.5 - variance *
+    /// factor`; with a jittery present cadence the variance term swamps the
+    /// average and the two are presented back to back.
+    fn with_fence_waits(on: bool) -> Self {
+        let number = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        };
+        let tuning = Self {
+            safety_margin_ms: number("VICTORY_FG_PACING_MARGIN_MS").unwrap_or(0.1),
+            variance_factor: number("VICTORY_FG_PACING_VARIANCE").unwrap_or(0.1),
             allow_hybrid_spin: false,
             hybrid_spin_time: 2,
             allow_wait_for_single_object_on_fence: on,
+        };
+        if on {
+            tracing::info!(
+                margin = tuning.safety_margin_ms,
+                variance = tuning.variance_factor,
+                "FidelityFX frame generation: frame pacing tuning"
+            );
         }
+        tuning
     }
 }
 
@@ -216,12 +245,29 @@ struct Prepare {
 }
 
 #[repr(C)]
+struct Present {
+    header: Header,
+    device: *mut c_void,
+    list: *mut c_void,
+    source: Resource,
+    ui: Resource,
+    output: Resource,
+    generated: bool,
+    frame_id: u64,
+}
+
+#[repr(C)]
 struct Generate {
     header: Header,
     list: *mut c_void,
     color: Resource,
     output: [Resource; 4],
     count: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: [i32; 4],
+    frame_id: u64,
 }
 
 #[repr(C)]
@@ -274,6 +320,16 @@ const _: () = {
     assert!(offset_of!(Generate, color) == 24);
     assert!(offset_of!(Generate, output) == 72);
     assert!(offset_of!(Generate, count) == 264);
+    assert!(offset_of!(Generate, reset) == 268);
+    assert!(offset_of!(Generate, transfer) == 272);
+    assert!(offset_of!(Generate, rect) == 284);
+    assert!(offset_of!(Generate, luminance) == 276);
+    assert!(offset_of!(Generate, frame_id) == 304);
+    assert!(offset_of!(Present, source) == 32);
+    assert!(offset_of!(Present, ui) == 80);
+    assert!(offset_of!(Present, output) == 128);
+    assert!(offset_of!(Present, generated) == 176);
+    assert!(offset_of!(Present, frame_id) == 184);
 };
 
 type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -470,10 +526,12 @@ impl Context {
     fn pace(&self, fence_waits: bool) -> u32 {
         // (Static: whether the proxy copies the tuning or keeps the pointer,
         // it stays valid.)
-        static TUNINGS: [PacingTuning; 2] = [
-            PacingTuning::with_fence_waits(false),
-            PacingTuning::with_fence_waits(true),
-        ];
+        static TUNINGS: std::sync::LazyLock<[PacingTuning; 2]> = std::sync::LazyLock::new(|| {
+            [
+                PacingTuning::with_fence_waits(false),
+                PacingTuning::with_fence_waits(true),
+            ]
+        });
         let tuning: *const PacingTuning = &TUNINGS[usize::from(fence_waits)];
         let mut desc = KeyValue {
             header: header(SWAPCHAIN_KEY_VALUE),
@@ -564,6 +622,22 @@ fn late_fraction() -> f32 {
 /// F7 pauses frame generation and starts it again. The proxy swap chain
 /// stays, so a paused present is an ordinary one (as with no upscaled frame).
 static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// The coming present goes through the proxy's interpolation path with the
+/// generator told to produce nothing (`generate` writes 0), so the proxy's
+/// pacer presents the real frame in its own order. The plain path (generation
+/// configured off) posts the present from the app's thread, while the pacer
+/// may still be presenting the entry before it — a way for an older real
+/// frame to land after a newer one (`VICTORY_FG_PLAIN=1` keeps the old
+/// behaviour).
+static DECLINE: AtomicBool = AtomicBool::new(false);
+
+/// Whether presents without a generated frame take the proxy's plain path
+/// (`VICTORY_FG_PLAIN=1`, the old behaviour, measured with `VICTORY_FG_MARK`).
+fn plain_path() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_PLAIN").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// Whether F7 has paused frame generation. It starts paused with
 /// `VICTORY_FRAMEGEN_PAUSED=1` (F7 turns it on).
@@ -665,7 +739,15 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
     // dispatch description the SDK owns.
     let g = unsafe { &*user.cast::<Generator>() };
-    if guard() && too_late_for_slot() {
+    if DECLINE.swap(false, Ordering::AcqRel) {
+        // SAFETY: a live dispatch description; the proxy presents the real
+        // frame of this entry instead.
+        unsafe { std::ptr::addr_of_mut!((*desc).count).write(0) };
+        trace(desc, true);
+        return OK;
+    }
+    let late = guard() && too_late_for_slot();
+    if late {
         if std::env::var("VICTORY_FG_CHECK").is_ok_and(|v| v.trim() == "1") {
             // Automatic detector: the moment a generated frame cannot make
             // its slot (and would be shown after a newer real frame).
@@ -683,6 +765,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: a live dispatch description; no dispatch, and the SDK sees
         // no generated frame, so it presents the real one instead.
         unsafe { std::ptr::addr_of_mut!((*desc).count).write(0) };
+        trace(desc, true);
         return OK;
     }
     // SAFETY: as above.
@@ -696,7 +779,259 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     } else {
         g.error.store(code, Ordering::Relaxed);
     }
+    trace(desc, late);
     code
+}
+
+/// A FidelityFX resource state as the Direct3D one for a copy.
+fn d3d_state(state: u32) -> u32 {
+    match state {
+        0x80 => 0x0,   // PRESENT
+        0x10 => 0x800, // COPY_SOURCE
+        0x20 => 0x400, // COPY_DEST
+        0x04 => 0x40,  // COMPUTE_READ
+        0x08 => 0x80,  // PIXEL_READ
+        0x02 => 0x8,   // UNORDERED_ACCESS
+        _ => 0x0,
+    }
+}
+
+/// A barcode read back from what a composite copied: its frame id, whether
+/// it was a generated frame, and the `(present, buffer)` bar it held.
+static READS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static READ_RING: Mutex<Option<Vec<ID3D12Resource>>> = Mutex::new(None);
+static READ_ENTRIES: Mutex<Vec<(u64, bool, usize)>> = Mutex::new(Vec::new());
+static READ_NEXT: AtomicU32 = AtomicU32::new(0);
+const READ_SLOTS: usize = 16;
+const BAR_X: u32 = 1816;
+const BAR_Y: u32 = 8;
+
+/// Copies the bar of `source` (in copy-source state, in `list`) into a
+/// readback slot for `frame_id` (diagnostic, `VICTORY_FG_TRACE_PRESENTS`).
+unsafe fn note_bar(device: *mut c_void, list: *mut c_void, source: &ID3D12Resource, frame_id: u64, generated: bool) {
+    if device.is_null() || list.is_null() {
+        return;
+    }
+    let mut ring = READ_RING.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.is_none() {
+        // SAFETY: the proxy's device, live in the callback.
+        let device = unsafe { ID3D12Device::from_raw(device) };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let pitch = (96 * 4u32).next_multiple_of(256);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(pitch) * 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made = Vec::with_capacity(READ_SLOTS);
+        for _ in 0..READ_SLOTS {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of readback buffers.
+            let made_one = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+            };
+            match (made_one, buffer) {
+                (Ok(()), Some(buffer)) => made.push(buffer),
+                _ => return,
+            }
+        }
+        std::mem::forget(device);
+        *ring = Some(made);
+    }
+    let ring = ring.as_ref().unwrap();
+    let slot = READ_NEXT.fetch_add(1, Ordering::Relaxed) as usize % ring.len();
+    let read = &ring[slot];
+    // SAFETY: an open command list; a live source and readback buffer.
+    let list = unsafe { ID3D12GraphicsCommandList::from_raw(list) };
+    let dst = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a live readback buffer.
+        pResource: unsafe { std::mem::transmute_copy(read) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 96,
+                    Height: 64,
+                    Depth: 1,
+                    RowPitch: (96 * 4u32).next_multiple_of(256),
+                },
+            },
+        },
+    };
+    let src = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a live source texture.
+        pResource: unsafe { std::mem::transmute_copy(source) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let boxed = D3D12_BOX {
+        left: BAR_X,
+        top: BAR_Y,
+        front: 0,
+        right: BAR_X + 96,
+        bottom: BAR_Y + 64,
+        back: 1,
+    };
+    // SAFETY: the source is in copy-source state at this point of the
+    // callback; the readback slot is ours.
+    unsafe {
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&boxed));
+        std::mem::forget(list);
+    }
+    READ_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).push((frame_id, generated, slot));
+}
+
+/// Drains the bars read back in the present callbacks (`VICTORY_FG_TRACE_PRESENTS`).
+pub(crate) fn drain_bars() {
+    if !crate::host::fg_trace_presents() {
+        return;
+    }
+    let mut entries = READ_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.is_empty() {
+        return;
+    }
+    let ring = READ_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ring) = ring.as_ref() else {
+        entries.clear();
+        return;
+    };
+    for (frame_id, generated, slot) in entries.drain(..) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copies ran presents ago; the mapping spans the bar.
+        let bar = unsafe {
+            if ring[slot].Map(0, None, Some(&mut data)).is_err() {
+                None
+            } else {
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 512 * 64);
+                let mut pattern = 0u32;
+                for i in 0..24usize {
+                    let (col, row) = (i % 6, i / 6);
+                    let (cx, cy) = (col * 16 + 8, row * 16 + 8);
+                    let mut sum = 0u32;
+                    for y in (cy - 3)..=(cy + 3) {
+                        for x in (cx - 3)..=(cx + 3) {
+                            sum += u32::from(bytes[y * 512 + x * 4 + 1]);
+                        }
+                    }
+                    if sum / 49 > 96 {
+                        pattern |= 1 << i;
+                    }
+                }
+                let value = pattern.wrapping_mul(0x008b_2f51) & 0x00ff_ffff;
+                Some((value >> 2, value & 3))
+            }
+        };
+        // SAFETY: mapped above.
+        unsafe { ring[slot].Unmap(0, None) };
+        match bar {
+            Some((present, buffer)) => {
+                tracing::info!(frame_id, generated, present, buffer, "FidelityFX frame generation: copied bar");
+            }
+            None => tracing::info!(frame_id, generated, "FidelityFX frame generation: copied bar not mapped"),
+        }
+    }
+}
+
+/// The proxy's present callback: the copy the default one does without a
+/// registered UI surface, with what it was given logged under
+/// `VICTORY_FG_TRACE_PRESENTS` (which resource each composite copies).
+unsafe extern "C" fn present(desc: *mut Present, _user: *mut c_void) -> u32 {
+    // SAFETY: the proxy passes a live description and command list to the
+    // callback it configured.
+    let (source, output, list, generated, frame_id) = unsafe {
+        let d = &*desc;
+        (d.source, d.output, d.list, d.generated, d.frame_id)
+    };
+    if crate::host::fg_trace_presents() {
+        tracing::info!(
+            frame_id,
+            generated,
+            source = source.resource as usize,
+            output = output.resource as usize,
+            ui = unsafe { (*desc).ui.resource as usize },
+            "FidelityFX frame generation: present callback"
+        );
+    }
+    if source.resource.is_null() || output.resource.is_null() {
+        return 1;
+    }
+    if list.is_null() {
+        return 1;
+    }
+    // SAFETY: live interfaces of the proxy's description and callback.
+    let (source, output, list) = unsafe {
+        (
+            ID3D12Resource::from_raw(source.resource),
+            ID3D12Resource::from_raw(output.resource),
+            ID3D12GraphicsCommandList::from_raw(list),
+        )
+    };
+    let (src_before, dst_before) = (
+        D3D12_RESOURCE_STATES(d3d_state(unsafe { (*desc).source.state }) as i32),
+        D3D12_RESOURCE_STATES(d3d_state(unsafe { (*desc).output.state }) as i32),
+    );
+    // SAFETY: the live command list and resources the proxy named; the
+    // states are the ones its description gives.
+    unsafe {
+        list.ResourceBarrier(&[
+            crate::host::transition(&source, src_before, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(&output, dst_before, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        if crate::host::fg_trace_presents() {
+            let device = unsafe { (*desc).device };
+            let raw = std::mem::transmute_copy::<ID3D12GraphicsCommandList, *mut c_void>(&list);
+            note_bar(device, raw, &source, frame_id, generated);
+        }
+        list.CopyResource(&output, &source);
+        list.ResourceBarrier(&[
+            crate::host::transition(&source, D3D12_RESOURCE_STATE_COPY_SOURCE, src_before),
+            crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, dst_before),
+        ]);
+    }
+    // The references came from `from_raw` without a reference of ours: the
+    // proxy owns them, so they are not released here.
+    std::mem::forget(source);
+    std::mem::forget(output);
+    std::mem::forget(list);
+    OK
+}
+
+/// `VICTORY_FG_TRACE_PRESENTS=1`: what the proxy asked to generate, for which
+/// frame id, and what came back.
+fn trace(desc: *mut Generate, dropped: bool) {
+    if !crate::host::fg_trace_presents() {
+        return;
+    }
+    // SAFETY: the live dispatch description the proxy passed to `generate`.
+    let (frame_id, reset, count, output) = unsafe {
+        (
+            std::ptr::addr_of!((*desc).frame_id).read(),
+            std::ptr::addr_of!((*desc).reset).read(),
+            std::ptr::addr_of!((*desc).count).read(),
+            std::ptr::addr_of!((*desc).output[0]).read().resource,
+        )
+    };
+    tracing::info!(frame_id, reset, count, dropped, output = ?output, "FidelityFX frame generation: generate");
 }
 
 /// Frame generation for one presenter: the proxy swap chain's context and
@@ -850,7 +1185,13 @@ impl Presentation {
         Configure {
             header: header(CONFIGURE),
             swapchain: chain.as_raw(),
-            present_callback: null(),
+            // (The trace's callback copies as the SDK's default one does
+            // without a UI surface, and reads the bar back.)
+            present_callback: if crate::host::fg_trace_presents() {
+                present as *const c_void
+            } else {
+                null()
+            },
             present_user: null_mut(),
             generate_callback: generator.map(|_| generate as Callback),
             generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
@@ -879,7 +1220,20 @@ impl Presentation {
     /// plain path, and the configure id still advances by one (the SDK's
     /// `frameID` rule), so a later re-arm never resets it.
     fn skip_present(&mut self, chain: &IDXGISwapChain3) {
-        if let Some(g) = &self.generator {
+        if let Some(g) = &self.generator
+            && !plain_path()
+        {
+            // Generation configured on, but the generator will say no for this
+            // present: the pacer still presents the real frame, in order with
+            // the entries around it.
+            let code = g
+                .context
+                .configure(&mut self.config(chain, true, [0; 2], None));
+            if code != OK {
+                tracing::warn!(code, "FidelityFX frame generation: configure failed (declined present)");
+            }
+            DECLINE.store(true, Ordering::Release);
+        } else if let Some(g) = &self.generator {
             let _ = g
                 .context
                 .configure(&mut self.config(chain, false, [0; 2], None));
@@ -1050,8 +1404,15 @@ impl Presentation {
         let Some(input) =
             input.filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
         else {
-            self.set_paced(false);
-            self.disable(chain);
+            // With a generator made, the present still goes through the
+            // proxy's pacer (it declines the frame), so the interval and the
+            // path stay the same as for the presents around it.
+            if self.generator.is_some() {
+                self.skip_present(chain);
+            } else {
+                self.set_paced(false);
+                self.disable(chain);
+            }
             return false;
         };
         let flags = input.frame.flags & MOTION_DEPTH_FLAGS;
@@ -1113,6 +1474,15 @@ impl Presentation {
             camera_right: [1.0, 0.0, 0.0],
             camera_forward: [0.0, 0.0, 1.0],
         };
+        if crate::host::fg_trace_presents() {
+            tracing::info!(
+                frame,
+                id = self.next_id,
+                reset,
+                hudless = hudless.is_some(),
+                "FidelityFX frame generation: prepared"
+            );
+        }
         self.armed = true;
         let code = g.context.dispatch(&mut prepare.header);
         if code != OK {
@@ -1180,6 +1550,29 @@ impl Presentation {
                 }
             }
             Err(code) => tracing::warn!(code, ?screen, ?render, "FidelityFX frame generation: no generator"),
+        }
+    }
+
+    /// Waits until the proxy's pacer has called Present for every image asked
+    /// for so far (`VICTORY_FG_WAIT_PRESENTS=1`): the app does not run ahead of
+    /// the images it scheduled, so no back buffer is written while an earlier
+    /// image is still to be presented.
+    pub(crate) fn wait_presented(&self, chain: &IDXGISwapChain3) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_FG_WAIT_PRESENTS").is_ok_and(|v| v.trim() == "1")) {
+            return;
+        }
+        let want = self.base_count.saturating_add(self.queued_images);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            // SAFETY: a live proxy swap chain.
+            let _ = unsafe { chain.GetLastPresentCount() };
+            // SAFETY: as above.
+            let now = unsafe { chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
+            if now >= want || std::time::Instant::now() > deadline {
+                return;
+            }
+            std::hint::spin_loop();
         }
     }
 

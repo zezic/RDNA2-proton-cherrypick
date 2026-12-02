@@ -107,6 +107,11 @@ def frames(path):
         at = pos + size
 
 
+def split(tagged):
+    """A decoded pattern is `(present << 2) | back buffer index`."""
+    return tagged >> 2, tagged & 3
+
+
 def decode(w, h, raw):
     img = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)[:, :, 1]
     value = 0
@@ -121,7 +126,7 @@ def decode(w, h, raw):
 
 
 def report(path):
-    numbers = [decode(w, h, raw) for w, h, raw in frames(path)]
+    numbers = [split(decode(w, h, raw)) for w, h, raw in frames(path)]
     if not numbers:
         raise SystemExit(f"{path}: no frames")
     runs = []
@@ -130,12 +135,13 @@ def report(path):
             runs[-1][1] += 1
         else:
             runs.append([n, 1])
-    back = [(runs[i - 1][0], runs[i][0], runs[i][1]) for i in range(1, len(runs)) if runs[i][0] < runs[i - 1][0]]
+    back = [(runs[i - 1][0], runs[i][0], runs[i][1]) for i in range(1, len(runs)) if runs[i][0][0] < runs[i - 1][0][0]]
+    show = lambda n: f"{n[0]}@{n[1]}"
     print(f"{path}: {len(numbers)} grabs, {len(runs)} images shown")
     print(f"  run lengths: median {int(np.median([k for _, k in runs]))}, max {max(k for _, k in runs)}")
     print(f"  step backs (an older present shown after a newer one): {len(back)}")
     for was, now, held in back[:40]:
-        print(f"    {was} -> {now} (held {held} grabs)")
+        print(f"    {show(was)} -> {show(now)} (held {held} grabs)")
     return len(back)
 
 
