@@ -8227,6 +8227,13 @@ impl Host {
         if p.framegen.is_some() {
             crate::framegen::drain_bars();
         }
+        // `VICTORY_FG_PRESENT_MS=<ms>`: a steady present cadence. The proxy's
+        // pacer spaces a present's generated and real images by its smoothed
+        // frame time, and a jittery cadence resets that average (the two then
+        // go out together).
+        if p.framegen.is_some() {
+            crate::framegen::pace_presents();
+        }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {

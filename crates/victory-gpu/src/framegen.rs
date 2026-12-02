@@ -168,6 +168,8 @@ struct Configure {
     only_generated: bool,
     rect: [i32; 4],
     id: u64,
+    draw_debug_pacing: bool,
+    pad: [u8; 7],
 }
 
 #[repr(C)]
@@ -314,7 +316,7 @@ const _: () = {
     assert!(size_of::<Create>() == 40);
     assert!(offset_of!(Create, display) == 20);
     assert!(offset_of!(Create, max_render) == 28);
-    assert!(size_of::<Configure>() == 144);
+    assert!(size_of::<Configure>() == 152);
     // ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 and
     // FfxApiSwapchainFramePacingTuning (C bools are a byte).
     assert!(offset_of!(KeyValue, key) == 16);
@@ -331,6 +333,7 @@ const _: () = {
     assert!(offset_of!(Configure, generate_user) == 48);
     assert!(offset_of!(Configure, enabled) == 56);
     assert!(offset_of!(Configure, id) == 136);
+    assert!(offset_of!(Configure, draw_debug_pacing) == 144);
     assert!(size_of::<Prepare>() == 232);
     assert!(offset_of!(Prepare, render) == 40);
     assert!(offset_of!(Prepare, jitter) == 48);
@@ -1255,6 +1258,10 @@ impl Presentation {
             only_generated: armed && only_generated(),
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
+            // The SDK reads these: they were left outside the struct before
+            // (it read past it), so its pacing debug draw saw stack bytes.
+            draw_debug_pacing: false,
+            pad: [0; 7],
         }
     }
 
@@ -1669,6 +1676,32 @@ impl Presentation {
 fn ui_resource() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_FG_UI").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_FG_PRESENT_MS=<ms>`: no present sooner than that after the last
+/// one (a steady cadence for the proxy's pacer).
+pub(crate) fn pace_presents() {
+    static MS: OnceLock<f64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_FG_PRESENT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && (1.0..=1000.0).contains(v))
+            .unwrap_or(0.0)
+    });
+    if ms <= 0.0 {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = *last {
+        let due = at + std::time::Duration::from_secs_f64(ms / 1000.0);
+        let now = std::time::Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+    }
+    *last = Some(std::time::Instant::now());
 }
 
 /// A transparent RGBA8 texture of `size` for the proxy's UI composition.
