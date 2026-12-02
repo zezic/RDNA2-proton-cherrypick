@@ -1099,6 +1099,10 @@ pub(crate) struct Presentation {
     /// Presents skipped by the late-frame guard, and why.
     skipped_backlog: u64,
     skipped_gpu_busy: u64,
+    /// Inputs of the last present that had them: a present with no fresh
+    /// record (the title's velocity pass arrives on its own schedule) reuses
+    /// them instead of turning generation off for that frame.
+    last_inputs: Option<Inputs>,
     /// A fully transparent UI resource for the proxy (`VICTORY_FG_UI=0`:
     /// none): with one, its composition pass writes every frame it shows as a
     /// render target, which leaves the back buffer with the barrier a plain
@@ -1178,6 +1182,7 @@ impl Presentation {
                 base_count,
                 skipped_backlog: 0,
                 skipped_gpu_busy: 0,
+                last_inputs: None,
                 paced: false,
                 ui: None,
             },
