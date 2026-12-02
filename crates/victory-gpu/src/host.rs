@@ -8411,6 +8411,9 @@ impl Host {
             p.panel.draw(self, copy, &back, (width, height), format);
             // The F1 settings menu, over the panel.
             p.menu.draw(self, copy, &back, (width, height), format);
+            // `VICTORY_FG_MARK=1`: the present's number in the corner, after
+            // the HUD-less copy of the scene, so it is UI to the generator.
+            crate::mark::draw(self, copy, &back, (width, height), frame);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -8477,8 +8480,32 @@ impl Host {
             // The proxy paces generated frames against the display.
             // `VICTORY_FG_SYNC0=1`: present immediately instead of at the
             // display's sync interval when generating.
-            let sync = u32::from(generated && !fg_sync0());
+            // The interval is one for every present while frame generation is
+            // on (`Presentation::paced`): Wine's Direct3D 12 swap chain
+            // recreates its Vulkan swap chain when it changes, and the
+            // late-frame guard would otherwise change it every few presents.
+            let paced = p.framegen.as_ref().is_some_and(|fg| fg.paced());
+            let sync = u32::from(paced && !fg_sync0());
+            let traced = p.framegen.is_some() && fg_trace_presents();
+            // SAFETY: a live proxy swap chain; its count of the images the
+            // real swap chain has shown so far.
+            let shown_before = traced.then(|| unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(0));
             let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
+            if let Some(before) = shown_before {
+                // SAFETY: as above. `images` counts what this present put on
+                // the real swap chain (1, or 2 with a generated frame);
+                // `made` what the generator put in its dispatch description.
+                let after = unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(before);
+                tracing::info!(
+                    frame,
+                    buffer = index,
+                    generated,
+                    sync,
+                    images = after.saturating_sub(before),
+                    made = crate::framegen::last_generated(),
+                    "FidelityFX frame generation: present"
+                );
+            }
 
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
@@ -9550,10 +9577,25 @@ fn fg_check() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_FG_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `VICTORY_FG_SYNC0=1`: generated presents use sync interval 0.
+/// `VICTORY_FG_SYNC0=1`: presents through the proxy use sync interval 0 (all
+/// of them while frame generation is on, so the interval never changes).
 fn fg_sync0() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_FG_SYNC0").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_FG_TRACE_PRESENTS=1`: log every present through the proxy with the
+/// back buffer it wrote and how many images it had shown (for correlating a
+/// `VICTORY_FG_MARK` capture with the presents).
+fn fg_trace_presents() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FG_TRACE_PRESENTS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: every present is logged (VICTORY_FG_TRACE_PRESENTS=1)");
+        }
+        on
+    })
 }
 
 /// `VICTORY_FG_HUDLESS=0`: present the composed frame with no HUD-less colour.

@@ -11,11 +11,11 @@
 # Options for start/restart:
 #   --res 1920x1080        output / window resolution (default 1920x1080)
 #   --preset 720p|1080p|1440p|4k      shortcut for --res
-#   --scale 0.85           render scale (default 0.85; 1.0 = native, no upscale)
+#   --scale 1.0            render scale (default 1.0 = native 1080p scene)
 #   --scale-preset native|quality|balanced|performance
 #   --no-fg                frame generation off (default: on, F7 toggles in game)
 #   --no-async             the generator on the game queue instead of async compute
-#   --pad                  a real pad is attached (VICTORY_ONE_PAD=1)
+#   --no-pad               no real pad (VICTORY_ONE_PAD=0); a pad is expected by default
 #   --output NAME          force a Sway output (default: newest HEADLESS-N>=2, else HEADLESS-1)
 #   --                        everything after is passed to run.sh unchanged
 #
@@ -108,7 +108,7 @@ cmd_stop() {
 }
 
 cmd_start() {
-    local res=1920x1080 scale=0.85 fg=1 async=1 one_pad=0 output=""
+    local res=1920x1080 scale=1.0 fg=1 async=1 one_pad=1 output=""
     local extra=()
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -135,6 +135,7 @@ cmd_start() {
             --no-fg) fg=0; shift ;;
             --no-async) async=0; shift ;;
             --pad) one_pad=1; shift ;;
+            --no-pad) one_pad=0; shift ;;
             --output) output=${2:?--output needs a name}; shift 2 ;;
             --) shift; extra=("$@"); break ;;
             -h|--help) sed -n '2,30p' "$0"; return 0 ;;

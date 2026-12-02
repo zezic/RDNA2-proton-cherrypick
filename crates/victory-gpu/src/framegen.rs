@@ -518,6 +518,9 @@ struct Generator {
 
 /// Total interpolated frames generated across presenters (for the HUD).
 static TOTAL_GENERATED: AtomicU64 = AtomicU64::new(0);
+/// The count the generator left in the last dispatch's description (1 when it
+/// produced a frame, 0 when the proxy did not run it): for the present trace.
+static LAST_GENERATED: AtomicU32 = AtomicU32::new(0);
 /// Currently armed frame-generation mode: `0` off/disarmed, `3` FG 3.x.
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
 
@@ -527,6 +530,12 @@ pub(crate) fn hud_status() -> (u8, u64) {
         ACTIVE_MODE.load(Ordering::Relaxed),
         TOTAL_GENERATED.load(Ordering::Relaxed),
     )
+}
+
+/// What the generator left in its last dispatch's description: 1 when it
+/// produced a frame, 0 when the proxy did not dispatch one (`VICTORY_FG_TRACE_PRESENTS`).
+pub(crate) fn last_generated() -> u32 {
+    LAST_GENERATED.load(Ordering::Relaxed)
 }
 
 /// The last app present and its smoothed interval, for the drop rule.
@@ -676,6 +685,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: the description is live for this call; the SDK may update
         // the generated-frame count in it.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
+        LAST_GENERATED.store(count, Ordering::Relaxed);
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
         TOTAL_GENERATED.fetch_add(u64::from(count), Ordering::Relaxed);
     } else {
@@ -706,6 +716,14 @@ pub(crate) struct Presentation {
     /// Presents skipped by the late-frame guard, and why.
     skipped_backlog: u64,
     skipped_gpu_busy: u64,
+    /// Frame generation is on for what the title shows (it has the inputs),
+    /// so every present through the proxy goes at the display's sync
+    /// interval: a change of interval makes Wine's Direct3D 12 swap chain
+    /// (dxgi) recreate its Vulkan swap chain, and an older image could then
+    /// be shown again after a newer one (`VICTORY_FG_MARK` captures: a
+    /// handful a 20 s window with the interval changing every few presents,
+    /// none with one interval throughout).
+    paced: bool,
 }
 
 impl Presentation {
@@ -772,8 +790,28 @@ impl Presentation {
                 base_count,
                 skipped_backlog: 0,
                 skipped_gpu_busy: 0,
+                paced: false,
             },
         ))
+    }
+
+    /// Whether presents through the proxy go at the display's sync interval
+    /// (frame generation on for what the title shows, and not paused).
+    pub(crate) fn paced(&self) -> bool {
+        self.paced && !paused()
+    }
+
+    /// Sets [`Presentation::paced`], saying when it changes (each change is a
+    /// recreate of Wine's Vulkan swap chain).
+    fn set_paced(&mut self, paced: bool) {
+        if self.paced != paced {
+            self.paced = paced;
+            tracing::info!(
+                paced,
+                "FidelityFX frame generation: presents through the proxy at the display's sync interval {}",
+                if paced { "from now on" } else { "no longer (immediate)" }
+            );
+        }
     }
 
     /// Frame generation off for the coming presents (another size, or no
@@ -857,6 +895,31 @@ impl Presentation {
     ) -> bool {
         poll_key();
         self.presents += 1;
+        // How many images the proxy presented between this app present and the
+        // last one: 2 when real+generated, 1 when the generated one was not
+        // presented (the case that precedes a held/backwards frame).
+        {
+            static LAST_COUNT: Mutex<Option<u64>> = Mutex::new(None);
+            static HIST: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+            let count = unsafe { chain.GetLastPresentCount() }.map(u64::from).unwrap_or(0);
+            let mut last = LAST_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(previous) = *last {
+                let delta = count.saturating_sub(previous).min(3) as usize;
+                let mut hist = HIST.lock().unwrap_or_else(|e| e.into_inner());
+                hist[delta] += 1;
+                if (hist[0] + hist[1] + hist[2] + hist[3]) % 300 == 0 {
+                    tracing::info!(
+                        frame,
+                        one = hist[1],
+                        two = hist[2],
+                        three_plus = hist[3],
+                        zero = hist[0],
+                        "FidelityFX frame generation: presents by the proxy per app present (last 300)"
+                    );
+                }
+            }
+            *last = Some(count);
+        }
         if self.presents == 600 && !EVER.load(Ordering::Relaxed) && !velocity::seen() {
             tracing::warn!(
                 "FidelityFX frame generation: 600 presents and neither a FidelityFX upscale nor the velocity pass from the title; nothing to generate from"
@@ -866,6 +929,7 @@ impl Presentation {
             take_inputs();
             velocity::take();
             velocity::take_hudless();
+            self.set_paced(false);
             self.skip_present(chain);
             return false;
         }
@@ -981,6 +1045,7 @@ impl Presentation {
         let Some(input) =
             input.filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
         else {
+            self.set_paced(false);
             self.disable(chain);
             return false;
         };
@@ -1054,6 +1119,7 @@ impl Presentation {
         self.next_id += 1;
         self.queued_images += 2;
         self.continuous += u64::from(!reset);
+        self.set_paced(true);
         ACTIVE_MODE.store(3, Ordering::Relaxed);
         if self.next_id == 1 {
             let screen = display;

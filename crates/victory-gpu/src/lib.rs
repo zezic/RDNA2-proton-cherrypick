@@ -59,6 +59,8 @@ mod kept; // VICTORY_SHRINK_KEPT=1 (off): room only a burst needed, given back
 mod lightprobe;
 pub(crate) mod list;
 #[cfg(windows)]
+mod mark;
+#[cfg(windows)]
 mod material_demand;
 #[cfg(windows)]
 mod memory;
