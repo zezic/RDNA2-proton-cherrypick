@@ -196,28 +196,35 @@ const PRESETS: &[(&str, &[(&str, &str)])] = &[
             ("VICTORY_VEHICLE_LOD_BIAS", "0.0"),
             ("VICTORY_GRASS_SHADOWS", ""),
             ("VICTORY_SHADOW_EXTRAS", ""),
+            ("VICTORY_KEEP_SHOWN", "1"),
+            ("VICTORY_FRAMES_MOST", "1"),
         ],
     ),
     (
+        // The measured bundle: 18.2 -> 22.1 fps mean in the 2026-12-03 drive.
         "balanced",
         &[
             ("VICTORY_LATE_MOST", "512"),
-            ("VICTORY_LOD_SCALE", "0.5"),
+            ("VICTORY_LOD_SCALE", "0.35"),
             ("VICTORY_SMALL_CULL", "2.5"),
             ("VICTORY_VEHICLE_LOD_BIAS", "0.5"),
             ("VICTORY_GRASS_SHADOWS", ""),
             ("VICTORY_SHADOW_EXTRAS", ""),
+            ("VICTORY_KEEP_SHOWN", "2"),
+            ("VICTORY_FRAMES_MOST", "2"),
         ],
     ),
     (
         "performance",
         &[
             ("VICTORY_LATE_MOST", "384"),
-            ("VICTORY_LOD_SCALE", "0.35"),
+            ("VICTORY_LOD_SCALE", "0.25"),
             ("VICTORY_SMALL_CULL", "3.5"),
             ("VICTORY_VEHICLE_LOD_BIAS", "1.5"),
             ("VICTORY_GRASS_SHADOWS", "0"),
             ("VICTORY_SHADOW_EXTRAS", "0"),
+            ("VICTORY_KEEP_SHOWN", "2"),
+            ("VICTORY_FRAMES_MOST", "2"),
         ],
     ),
 ];
@@ -1427,12 +1434,14 @@ mod tests {
         m.values[preset] = "performance".to_owned();
         m.apply_preset("performance");
         assert_eq!(m.values[lates], "384");
-        assert_eq!(m.values[lod], "0.35");
+        assert_eq!(m.values[lod], "0.25");
         assert_eq!(m.values[grass], "0");
         m.values[preset] = "balanced".to_owned();
         m.apply_preset("balanced");
         assert_eq!(m.values[lates], "512");
-        assert_eq!(m.values[lod], "0.5");
+        assert_eq!(m.values[lod], "0.35");
+        assert_eq!(m.values[ITEMS.iter().position(|i| i.var == "VICTORY_KEEP_SHOWN").unwrap()], "2");
+        assert_eq!(m.values[ITEMS.iter().position(|i| i.var == "VICTORY_FRAMES_MOST").unwrap()], "2");
         // LB+RB+D-pad Down from BALANCED (in the row's own order).
         m.values[preset] = "balanced".to_owned();
         m.step_preset(1);
