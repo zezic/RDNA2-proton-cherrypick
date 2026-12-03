@@ -1654,12 +1654,14 @@ mod host {
             // A runtime chord (LB+RB + Start/Y/D-pad) drives our menu; the
             // title does not see its second button. (The menu's own query
             // reads XInput and still gets it.)
-            const CHORD: u32 = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER;
+            const CHORD: u32 =
+                (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER) as u32;
+            const CHORD_BUTTONS: u32 = (XINPUT_GAMEPAD_START
+                | XINPUT_GAMEPAD_Y
+                | XINPUT_GAMEPAD_DPAD_UP
+                | XINPUT_GAMEPAD_DPAD_DOWN) as u32;
             if pad.buttons & CHORD == CHORD {
-                pad.buttons &= !(XINPUT_GAMEPAD_START
-                    | XINPUT_GAMEPAD_Y
-                    | XINPUT_GAMEPAD_DPAD_UP
-                    | XINPUT_GAMEPAD_DPAD_DOWN);
+                pad.buttons &= !CHORD_BUTTONS;
             }
             // A button tapped between two of the title's looks stays down
             // until it has looked.

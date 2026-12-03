@@ -245,10 +245,32 @@ CP/join/bind-filter switches.
   screen-space estimate, so a light that leaves the screen loses its local
   bounce. `VICTORY_BVH_BUILDER=1` runs the title's ray structures, and
   `VICTORY_BVH_HARDWARE=1` uses the RDNA 2 ray accelerators for the node
-  test. This is the only path that gives world-space (off-screen) GI; it is
-  unmeasured here, so A/B it:
-  `VICTORY_BVH_BUILDER=1 VICTORY_BVH_HARDWARE=1` against the ambient
-  stand-in, same save and time of day.
+  test. The hardware test really turns on here (`on=true`) and measured
+  18.7 fps against 18.2 with the inline test in the heavy drive (p90 56.8
+  against 64.2 ms). But the resolve stays a screen-probe pass even with the
+  rays on, so this removes the intersection cost, not the screen-space
+  limitation: a primary light off camera is still not a GI source. Only a
+  world-space GI injection would change that; `VICTORY_AMBIENT` only raises
+  a uniform screen estimate.
+- **Measured A/B (2026-12-03, RX 6800 XT, 0.85 scale, headless drive, 30 s,
+  same scripted walk).** Each row is one run; the drive's draw count varies a
+  little, so read draws with the frame rate:
+
+  | Run | mean fps | median | 1% low | p90 ms | worst ms | >100 ms | draws |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | baseline | 18.2 | 18.6 | 15.3 | 64.2 | 170 | 20 | 10,968 |
+  | `LOD_SCALE=0.35 SMALL_CULL=2.5 VEHICLE_LOD_BIAS=0.5` | 20.2 | 20.4 | 16.5 | 59.9 | 265 | 15 | 7,891 |
+  | `KEEP_SHOWN=2` | 19.3 | 19.5 | 16.5 | 60.1 | 177 | 15 | 10,153 |
+  | `FRAMES_MOST=2` | 18.8 | 18.8 | 16.7 | 58.9 | 151 | 20 | 10,035 |
+  | `BVH_HARDWARE=1` | 18.7 | 18.5 | 15.8 | 56.8 | 176 | 17 | 10,047 |
+  | **LOD + KEEP_SHOWN + FRAMES_MOST** | **22.1** | **21.9** | **18.5** | **48.7** | **121** | **9** | **7,200** |
+
+  The combined set is **+21 % mean frame rate, +21 % on the 1 % low, −24 %
+  p90 frame time, and less than half the >100 ms seconds**. The LOD preset is
+  the largest single win and the only one with an obvious visual trade
+  (nearer low-detail models; one 265 ms streaming spike in that run). The
+  LOD patch sites report `Done` and the 500 ms hold restores the values the
+  title writes back.
 - **Shadow flicker.** VKtory has no sunset-specific report, but the same
   shape (a one-frame dropout every ~30 frames, downstream of the target-less
   passes) is measured there on a boat-cutscene face and a static night

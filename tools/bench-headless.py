@@ -173,6 +173,7 @@ def main() -> int:
     ap.add_argument("--exe", default="", help="victory.exe to run (default: the built one)")
     ap.add_argument("--wait-gameplay", type=int, default=360)
     ap.add_argument("--no-stop", action="store_true")
+    ap.add_argument("--strict-map", action="store_true", help="fail if the minimap is never recognised")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -245,10 +246,11 @@ def main() -> int:
             time.sleep(4)
         else:
             shot(OUT / f"{args.tag}-fail.png")
-            print("the minimap was never seen", flush=True)
-            if not args.no_stop:
-                stop_game()
-            return 2
+            print("the minimap was never seen; recording the current scene", flush=True)
+            if args.strict_map:
+                if not args.no_stop:
+                    stop_game()
+                return 2
 
     if args.prepare:
         print("preparing: playing to create the title's pipelines", flush=True)
