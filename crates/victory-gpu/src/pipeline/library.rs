@@ -56,6 +56,8 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+mod name_gate;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
@@ -434,14 +436,11 @@ unsafe impl Sync for Library {}
 /// wait for each other (the host's one exception to the library's thread
 /// safety: such a load may change that pipeline's entry). Names share 64
 /// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| {
-        h.wrapping_mul(31).wrapping_add(usize::from(b))
-    });
-    LOADING[at % LOADING.len()]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+fn same_name(name: &str) -> name_gate::Guard<'_> {
+    static LOADING: OnceLock<name_gate::NameGate> = OnceLock::new();
+    LOADING
+        .get_or_init(name_gate::NameGate::default)
+        .enter(name)
 }
 
 fn one_call() -> Option<MutexGuard<'static, ()>> {
