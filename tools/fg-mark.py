@@ -149,9 +149,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--seconds", type=float, default=20.0)
     p.add_argument("--output", help="Sway output name (default: newest HEADLESS-N, N>=2)")
+    p.add_argument("--patch", type=int, default=16, help="barcode patch size in captured pixels (16 at 1920x1080; 8 when the stream is half the title's output)")
+    p.add_argument("--margin", type=int, default=8, help="barcode margin in captured pixels (8 at 1920x1080; 4 when the stream is half)")
     p.add_argument("--capture-only", metavar="FILE", help="write the capture and do not decode it")
     p.add_argument("--decode", metavar="FILE", help="decode an existing capture")
     args = p.parse_args()
+
+    global PATCH, WIDTH, HEIGHT, MARGIN
+    PATCH = args.patch
+    MARGIN = args.margin
+    WIDTH = PATCH * COLUMNS
+    HEIGHT = PATCH * ROWS
 
     if args.decode:
         report(args.decode)
