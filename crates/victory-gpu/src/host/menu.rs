@@ -107,11 +107,11 @@ const ITEMS: &[Item] = &[
     // The title's traced indirect light: the structure builder makes its rays
     // hit the world (off-screen lights included); the card's node test runs
     // the intersections on the ray accelerators.
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY-TRACED GLOBAL GI", values: &[("", "OFF (AMBIENT STAND-IN)"), ("1", "ON (BUILDER)")], live: false },
-    Item { var: "VICTORY_BVH_HARDWARE", label: "HARDWARE RAY TESTS", values: &[("", "OFF (INLINE)"), ("1", "ON (RDNA RAY UNITS)")], live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY-TRACED GLOBAL GI", values: &[("", "AS LAUNCHED"), ("1", "ON (BUILDER)"), ("0", "OFF (AMBIENT STAND-IN)")], live: false },
+    Item { var: "VICTORY_BVH_HARDWARE", label: "HARDWARE RAY TESTS", values: &[("", "AS LAUNCHED"), ("1", "ON (RDNA RAY UNITS)"), ("0", "OFF (INLINE)")], live: false },
     // The stand-in's share of the screen-space estimate, when the builder is off.
     Item { var: "VICTORY_AMBIENT", label: "AMBIENT ESTIMATE", values: &[("0.8", "0.8 (DEFAULT)"), ("1.0", "1.0"), ("0.5", "0.5"), ("0", "OFF (TITLE'S OWN)")], live: false },
-    Item { var: "VICTORY_AMBIENT_RT", label: "KEEP TRACED LIGHT", values: &[("", "OFF"), ("0.7,1.5", "BAND 0.7-1.5")], live: false },
+    Item { var: "VICTORY_AMBIENT_RT", label: "KEEP TRACED LIGHT", values: &[("", "AS LAUNCHED"), ("0", "OFF (NO BAND)"), ("0.7,1.5", "BAND 0.7-1.5")], live: false },
     // The title's LOD and cull settings (`loader/detail.rs`, xmem df5e808):
     // read once at start, and kept at the value asked for.
     Item { var: "VICTORY_LOD_SCALE", label: "WORLD LOD SCALE", values: &[("1.0", "1.0 (TITLE)"), ("0.5", "0.5"), ("0.35", "0.35 (HYDRA)"), ("0.25", "0.25"), ("0.1", "0.1")], live: false },
