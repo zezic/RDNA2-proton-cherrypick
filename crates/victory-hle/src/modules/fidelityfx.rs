@@ -268,6 +268,7 @@ fn serve(dir: &Path, any: bool) -> Result<(), String> {
     // its FidelityFX path (whose depth and motion vectors frame generation
     // reads) instead of its own built-in upscaler.
     victory_gpu::external::enable_host_fidelityfx();
+    victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: the host's upscaler serves the title's");
     Ok(())
 }

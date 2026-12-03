@@ -3,6 +3,7 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -12,6 +13,22 @@ use windows::Win32::Graphics::Direct3D12::{
 use crate::object::This;
 
 static HOST_FIDELITYFX: AtomicBool = AtomicBool::new(false);
+static UPSCALER_VERSION: OnceLock<String> = OnceLock::new();
+
+/// Records the active FidelityFX upscaler version string (e.g. `"4.1.2"` or
+/// `"3.1.6"`), for the panel's label.
+pub fn set_upscaler_version(version: String) {
+    let _ = UPSCALER_VERSION.set(version);
+}
+
+/// The panel's name for the host upscaler: `"FSR 3"` when a 3.x build serves
+/// the title (RDNA 2/3), else `"FSR 4"`.
+pub(crate) fn upscaler_label() -> (&'static str, &'static str) {
+    match UPSCALER_VERSION.get() {
+        Some(v) if v.starts_with("3.") => ("FSR 3", "FSR3"),
+        _ => ("FSR 4", "FSR4"),
+    }
+}
 
 /// Enables compatibility behaviour for a successfully loaded host upscaler:
 /// the device then answers the shader-model, wave-lane and 16-bit queries

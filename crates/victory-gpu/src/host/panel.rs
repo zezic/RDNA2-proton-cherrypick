@@ -605,11 +605,16 @@ fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
-        let fsr = |scale, name, short| Upscaler { scale, name, short };
+        let (label, short) = crate::external::upscaler_label();
+        let fsr = |scale, tier, short_tier| Upscaler {
+            scale,
+            name: Box::leak(format!("{label} {tier}").into_boxed_str()),
+            short: Box::leak(format!("{short} {short_tier}").into_boxed_str()),
+        };
         match var("VICTORY_FSR_4K").as_deref() {
-            Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
-            Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
-            Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
+            Some("quality") => fsr(2.0 / 3.0, "Quality", "Q"),
+            Some("balanced") => fsr(1.0 / 1.7, "Balanced", "B"),
+            Some("performance") => fsr(0.5, "Performance", "P"),
             _ => Upscaler {
                 scale: var("VICTORY_RENDER_SCALE")
                     .and_then(|v| v.parse::<f32>().ok())
