@@ -73,7 +73,14 @@ fn save(path: &Path, name: &str, blob: &[u8]) -> io::Result<()> {
         f.write_all(name.as_bytes())?;
         f.write_all(blake3::hash(blob).as_bytes())?;
         f.write_all(blob)?;
-        f.sync_all()?;
+        // A sync per file made preparation wait on the disk: on btrfs over
+        // LUKS the 94,000 pipelines' fsyncs held workers in the log commit
+        // with the processors half idle. A file the power cut short fails
+        // its hash on load and is made again (`VICTORY_WARM_SYNC=1`: sync
+        // each as before).
+        if sync_each() {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, path)
     })();
@@ -213,7 +220,19 @@ pub(super) fn pipeline(
     Ok(pso)
 }
 
+fn sync_each() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WARM_SYNC").is_ok_and(|v| v == "1"))
+}
+
 pub(super) fn jobs() -> usize {
+    // VICTORY_WARM_JOBS=<n>: that many, 1 to 64, whatever the memory says.
+    if let Some(n) = std::env::var("VICTORY_WARM_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return n.clamp(1, 64);
+    }
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let memory = crate::host::available_physical_ram()
         .map_or(4, |n| (n.saturating_sub(8 << 30) / (768 << 20)) as usize);
