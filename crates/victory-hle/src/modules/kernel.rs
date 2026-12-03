@@ -420,6 +420,58 @@ pub(crate) extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// `Sleep(0)` from a thread that spins: sixteen yields, then a 50 us wait.
+/// One title thread spinning at 100 % was a large share of a 6-core CPU
+/// (clankerVI 7ea54c8; `VICTORY_SLEEP0_YIELD=0` restores the host's Sleep).
+pub(crate) extern "system" fn Sleep(ms: u32) {
+    #[cfg(windows)]
+    {
+        static THROTTLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if ms == 0
+            && *THROTTLE.get_or_init(|| {
+                std::env::var_os("VICTORY_SLEEP0_YIELD").is_none_or(|v| v != "0")
+            })
+        {
+            #[cfg(target_arch = "x86_64")]
+            {
+                thread_local! {
+                    static STREAK: std::cell::Cell<(u32, u64)> =
+                        const { std::cell::Cell::new((0, 0)) };
+                }
+                // SAFETY: a plain read of the time-stamp counter.
+                let now = unsafe { core::arch::x86_64::_rdtsc() };
+                let (prev, last) = STREAK.get();
+                let streak = if now.wrapping_sub(last) < 100_000 { prev + 1 } else { 0 };
+                STREAK.set((streak, now));
+                if streak < 16 {
+                    std::hint::spin_loop();
+                    return;
+                }
+                #[link(name = "ntdll")]
+                // SAFETY: the signature of ntdll's delay call.
+                unsafe extern "system" {
+                    fn NtDelayExecution(alertable: u8, interval: *const i64) -> i32;
+                }
+                // A relative wait of 500 hundred-nanoseconds: 50 microseconds.
+                let delay: i64 = -500;
+                // SAFETY: a relative timer, not alertable.
+                unsafe { NtDelayExecution(0, &delay) };
+                return;
+            }
+        }
+        // SAFETY: the host's own Sleep.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+    }
+    #[cfg(not(windows))]
+    {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -430,11 +482,13 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-synch-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
             hle_export!(__p___argc),
             hle_export!(__p___argv),
+            hle_export!(Sleep),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),

@@ -41,13 +41,13 @@
 //!   in the line too ([`queued`]).
 //!
 //! The line is bounded: a present returns when the one before it was shown
-//! ([`FRAMES_MOST`]), and a submission when at most [`RUNS_MOST`] are in the
+//! ([`frames_most`]), and a submission when at most [`RUNS_MOST`] are in the
 //! line.
 
 use crate::clock::Instant;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use super::This;
@@ -794,8 +794,19 @@ const JOINED: usize = 10;
 const RUNS_MOST: usize = 64;
 
 /// How many presents may be in the line when a present call returns (1: the
-/// frame before is sent, this one may not be).
-const FRAMES_MOST: usize = 1;
+/// frame before is sent, this one may not be). `VICTORY_FRAMES_MOST=2..4`
+/// lets the title record the next frame while this one is still presented
+/// (clankerVI 9fd1cd2); off (1) unless asked, so the frame generation order
+/// is the measured one.
+fn frames_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_FRAMES_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(1, |n| n.clamp(1, 4))
+    })
+}
 
 thread_local! {
     /// This is the thread that does what is in the line.
@@ -834,7 +845,7 @@ fn lane() -> &'static Lane<Job> {
             ));
         }
         tracing::info!(
-            frames = FRAMES_MOST,
+            frames = frames_most(),
             runs = RUNS_MOST,
             "submissions are prepared and sent by a thread of ours, not by the thread that submits"
         );
@@ -987,7 +998,7 @@ pub(super) fn present(
     lane().push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(FRAMES_MOST);
+    LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

@@ -27,6 +27,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
+use windows_sys::Win32::UI::Input::XboxController::{
+    XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT,
+    XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER,
+    XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_Y, XINPUT_STATE,
+    XInputGetState,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
@@ -51,6 +57,14 @@ const ABOUT_RESET: [&str; 3] = [
 ];
 /// The last line of the box: where this build comes from.
 const REPO: &str = "MENU: GIT.GTAHUB.ST/TREX/DOLORES   BUILD: LEGENDARY";
+/// The pad's chords, as key codes of their own (the key thread pushes them
+/// beside the keyboard's): a TV's Punktfunk client sends the pad, not F1/F7.
+const VK_PERF_PAGE: u16 = 0xE000;
+const VK_FG_TOGGLE: u16 = 0xE001;
+const VK_PRESET_PREV: u16 = 0xE002;
+const VK_PRESET_NEXT: u16 = 0xE003;
+/// The Performance folder's index in [`FOLDERS`].
+const PERFORMANCE: usize = 1;
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -73,6 +87,52 @@ const ITEMS: &[Item] = &[
     // (Dolores) The output's lines: the HUD is laid out for 2160, so fewer draw it larger
     // (21:9 stops at 1856 lines, 4K's pixels). More lines cost the card more.
     Item { var: "VICTORY_HUD_LINES", label: "HUD SIZE", values: &[("1440", "LARGE (1440 LINES)"), ("2160", "NORMAL (2160 LINES)")], live: false },
+    // The statistics panel (`host/panel.rs`): the pad's LB+RB+Back does the same.
+    Item { var: "VICTORY_PANEL", label: "STATISTICS PANEL", values: &[("", "AS PLAYED"), ("1", "FULL"), ("compact", "COMPACT"), ("0", "HIDDEN")], live: true },
+    // The same switch F7 toggles (`framegen.rs`): the pad's LB+RB+Y.
+    Item { var: "VICTORY_FRAMEGEN_PAUSED", label: "FRAME GENERATION", values: &[("0", "ON"), ("1", "PAUSED")], live: true },
+    // A bundle of the rows below, chosen at once: the pad's LB+RB+D-pad.
+    Item { var: "VICTORY_PERF_PRESET", label: "PERFORMANCE PRESET", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
+    // The submission relay's depth (`host.rs late_most`): read once at start.
+    Item { var: "VICTORY_LATE_MOST", label: "LATES IN FLIGHT", values: &[("512", "512"), ("384", "384 (CLANKER)"), ("256", "256 (BUILD DEFAULT)")], live: false },
+    // Presents in the line (`queue/behind.rs`): 2 overlaps the next frame's
+    // record with this present; the FG order was measured at 1.
+    Item { var: "VICTORY_FRAMES_MOST", label: "PRESENTS IN FLIGHT", values: &[("1", "1"), ("2", "2 (PIPELINE)"), ("3", "3"), ("4", "4")], live: false },
+    // The sweep interval (`host.rs sweep_every_ms`): rarer keeps the card's
+    // staging and textures longer; the pressed interval applies under pressure.
+    Item { var: "VICTORY_SWEEP_EVERY_MS", label: "SWEEP WHEN IDLE (MS)", values: &[("15000", "15000 (DEFAULT)"), ("8000", "8000"), ("5000", "5000"), ("1000", "1000 (OLD)")], live: false },
+    Item { var: "VICTORY_SWEEP_PRESSED_MS", label: "SWEEP WHEN FULL (MS)", values: &[("1500", "1500 (DEFAULT)"), ("8000", "8000")], live: false },
+    // What a slot keeps showing while a new texture is made (foxhound 2f1fb79).
+    Item { var: "VICTORY_KEEP_SHOWN", label: "KEEP LAST TEXTURE", values: &[("1", "1 (SAME KIND)"), ("2", "2 (ANY SAME SIZE)"), ("0", "0 (NONE)")], live: false },
+    // The title's traced indirect light: the structure builder makes its rays
+    // hit the world (off-screen lights included); the card's node test runs
+    // the intersections on the ray accelerators.
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY-TRACED GLOBAL GI", values: &[("", "OFF (AMBIENT STAND-IN)"), ("1", "ON (BUILDER)")], live: false },
+    Item { var: "VICTORY_BVH_HARDWARE", label: "HARDWARE RAY TESTS", values: &[("", "OFF (INLINE)"), ("1", "ON (RDNA RAY UNITS)")], live: false },
+    // The stand-in's share of the screen-space estimate, when the builder is off.
+    Item { var: "VICTORY_AMBIENT", label: "AMBIENT ESTIMATE", values: &[("0.8", "0.8 (DEFAULT)"), ("1.0", "1.0"), ("0.5", "0.5"), ("0", "OFF (TITLE'S OWN)")], live: false },
+    Item { var: "VICTORY_AMBIENT_RT", label: "KEEP TRACED LIGHT", values: &[("", "OFF"), ("0.7,1.5", "BAND 0.7-1.5")], live: false },
+    // The title's LOD and cull settings (`loader/detail.rs`, xmem df5e808):
+    // read once at start, and kept at the value asked for.
+    Item { var: "VICTORY_LOD_SCALE", label: "WORLD LOD SCALE", values: &[("1.0", "1.0 (TITLE)"), ("0.5", "0.5"), ("0.35", "0.35 (HYDRA)"), ("0.25", "0.25"), ("0.1", "0.1")], live: false },
+    Item { var: "VICTORY_SMALL_CULL", label: "SMALL-OBJECT CULL", values: &[("1.0", "1.0 (TITLE)"), ("2.5", "2.5"), ("3.5", "3.5"), ("5.0", "5.0"), ("8.0", "8.0")], live: false },
+    Item { var: "VICTORY_VEHICLE_LOD_BIAS", label: "VEHICLE LOD BIAS", values: &[("0.0", "0.0 (TITLE)"), ("0.5", "0.5"), ("1.5", "1.5"), ("2.0", "2.0")], live: false },
+    // The furthest-reaching RAGE 9 shadow/foliage/volumetric switches (xmem
+    // 95966c7). Lower shadow quality and fewer cascades can make a low sun's
+    // long tree shadows shimmer more; higher is the quality direction.
+    Item { var: "VICTORY_GRASS_SHADOWS", label: "GRASS SHADOWS", values: &[("", "TITLE'S OWN"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_SHADOW_EXTRAS", label: "ALPHA/PARTICLE SHADOWS", values: &[("", "TITLE'S OWN"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_LOW_SHADOWS", label: "SHADOW RESOLUTION", values: &[("", "TITLE'S OWN"), ("2048", "2048"), ("1536", "1536"), ("1280", "1280"), ("1024", "1024"), ("768", "768"), ("512", "512")], live: false },
+    Item { var: "VICTORY_SHADOW_CASCADES", label: "SHADOW CASCADES", values: &[("", "TITLE'S OWN (4)"), ("1", "1"), ("2", "2"), ("3", "3")], live: false },
+    Item { var: "VICTORY_SHADOW_DIST", label: "SHADOW DISTANCE", values: &[("", "TITLE'S OWN"), ("low", "LOW (NO LONG SHADOWS)")], live: false },
+    Item { var: "VICTORY_TREE_TESS", label: "TREE TESSELLATION", values: &[("", "TITLE'S OWN"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_FOLIAGE_TIER", label: "FOLIAGE DISTANCE", values: &[("", "TITLE'S OWN"), ("low", "LOW")], live: false },
+    Item { var: "VICTORY_LOW_VOLUMETRIC", label: "VOLUMETRIC MAP", values: &[("", "TITLE'S OWN"), ("1", "LOW (128PX)")], live: false },
+    Item { var: "VICTORY_VOLUMETRIC_QUALITY", label: "VOLUMETRIC QUALITY", values: &[("", "TITLE'S OWN"), ("0", "0 LOW"), ("1", "1 MED"), ("2", "2 HIGH"), ("3", "3 ULTRA")], live: false },
+    Item { var: "VICTORY_TREE_QUALITY", label: "TREE QUALITY", values: &[("", "TITLE'S OWN"), ("0", "0 LOW"), ("1", "1 MED"), ("2", "2 HIGH"), ("3", "3 ULTRA")], live: false },
+    Item { var: "VICTORY_WORLD_DIST_SCALE", label: "WORLD DISTANCE", values: &[("", "TITLE'S OWN"), ("0.8", "0.8"), ("0.6", "0.6")], live: false },
+    Item { var: "VICTORY_TESS_LOW", label: "TESSELLATION QUALITY", values: &[("", "TITLE'S OWN"), ("1", "LOW")], live: false },
+    Item { var: "VICTORY_ITER_TIER", label: "SUBSYSTEM ITERATIONS", values: &[("", "TITLE'S OWN"), ("0", "LOW")], live: false },
 ];
 /// The lines after the folders.
 const ACTIONS: [&str; 3] = ["SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
@@ -80,7 +140,87 @@ const ACTIONS: [&str; 3] = ["SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS",
 /// (Dolores) The menu's folders: a name and its settings by variable, in the
 /// order shown. The last folder (an empty list) takes every setting no other
 /// folder names.
-const FOLDERS: [(&str, &[&str]); 1] = [("GRAPHICS", &["VICTORY_ASPECT", "VICTORY_HUD_LINES"])];
+const FOLDERS: [(&str, &[&str]); 4] = [
+    ("GRAPHICS", &["VICTORY_ASPECT", "VICTORY_HUD_LINES"]),
+    (
+        "PERFORMANCE",
+        &[
+            "VICTORY_PERF_PRESET",
+            "VICTORY_PANEL",
+            "VICTORY_FRAMEGEN_PAUSED",
+            "VICTORY_LATE_MOST",
+            "VICTORY_FRAMES_MOST",
+        ],
+    ),
+    (
+        "LIGHTING AND RT",
+        &[
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_BVH_HARDWARE",
+            "VICTORY_AMBIENT",
+            "VICTORY_AMBIENT_RT",
+        ],
+    ),
+    (
+        "SHADOWS AND LOD",
+        &[
+            "VICTORY_LOD_SCALE",
+            "VICTORY_SMALL_CULL",
+            "VICTORY_VEHICLE_LOD_BIAS",
+            "VICTORY_GRASS_SHADOWS",
+            "VICTORY_SHADOW_EXTRAS",
+            "VICTORY_LOW_SHADOWS",
+            "VICTORY_SHADOW_CASCADES",
+            "VICTORY_SHADOW_DIST",
+            "VICTORY_TREE_TESS",
+            "VICTORY_FOLIAGE_TIER",
+            "VICTORY_LOW_VOLUMETRIC",
+            "VICTORY_VOLUMETRIC_QUALITY",
+            "VICTORY_TREE_QUALITY",
+            "VICTORY_WORLD_DIST_SCALE",
+            "VICTORY_TESS_LOW",
+            "VICTORY_ITER_TIER",
+        ],
+    ),
+];
+
+/// What each performance preset sets, by variable and value: the rows it
+/// names move to these values, and are saved with the rest.
+const PRESETS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "quality",
+        &[
+            ("VICTORY_LATE_MOST", "512"),
+            ("VICTORY_LOD_SCALE", "1.0"),
+            ("VICTORY_SMALL_CULL", "1.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.0"),
+            ("VICTORY_GRASS_SHADOWS", ""),
+            ("VICTORY_SHADOW_EXTRAS", ""),
+        ],
+    ),
+    (
+        "balanced",
+        &[
+            ("VICTORY_LATE_MOST", "512"),
+            ("VICTORY_LOD_SCALE", "0.5"),
+            ("VICTORY_SMALL_CULL", "2.5"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.5"),
+            ("VICTORY_GRASS_SHADOWS", ""),
+            ("VICTORY_SHADOW_EXTRAS", ""),
+        ],
+    ),
+    (
+        "performance",
+        &[
+            ("VICTORY_LATE_MOST", "384"),
+            ("VICTORY_LOD_SCALE", "0.35"),
+            ("VICTORY_SMALL_CULL", "3.5"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "1.5"),
+            ("VICTORY_GRASS_SHADOWS", "0"),
+            ("VICTORY_SHADOW_EXTRAS", "0"),
+        ],
+    ),
+];
 
 /// (Dolores) The settings of folder `f`, as indices into [`ITEMS`].
 fn folder_items(f: usize) -> Vec<usize> {
@@ -482,24 +622,91 @@ fn keys() -> &'static Mutex<Vec<u16>> {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 8] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK];
             let mut was = [false; WATCHED.len()];
+            let mut pad = PadHeld::default();
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let mut process = 0;
                 // SAFETY: plain queries; room for the answer.
                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
                 let ours = process == std::process::id();
+                let mut pressed = Vec::new();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        pressed.push(vk);
                     }
                     was[i] = down;
+                }
+                if ours {
+                    pad.presses(&mut pressed);
+                } else {
+                    pad = PadHeld::default();
+                }
+                if !pressed.is_empty() {
+                    keys().lock().unwrap_or_else(|e| e.into_inner()).extend(pressed);
                 }
             }
         });
         Mutex::new(Vec::new())
     })
+}
+
+/// The pad's buttons on the last look, for one action per press.
+#[derive(Default)]
+struct PadHeld {
+    buttons: u16,
+}
+
+impl PadHeld {
+    /// Adds the pad's presses as menu keys: the `LB+RB` chords whether the
+    /// menu is open or not, and D-pad/A/B as the menu's own keys while it is.
+    /// A chord's direction picks a preset, not a row, so it does not move too.
+    fn presses(&mut self, out: &mut Vec<u16>) {
+        let mut buttons = 0u16;
+        for slot in 0..4 {
+            let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+            // SAFETY: room for the state; an unplugged slot answers non-zero.
+            if unsafe { XInputGetState(slot, &mut state) } == 0 {
+                buttons = state.Gamepad.wButtons;
+                break;
+            }
+        }
+        let pressed = buttons & !self.buttons;
+        self.buttons = buttons;
+        if pressed == 0 {
+            return;
+        }
+        const CHORD: u16 = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if buttons & CHORD == CHORD {
+            for (button, key) in [
+                (XINPUT_GAMEPAD_START, VK_PERF_PAGE),
+                (XINPUT_GAMEPAD_Y, VK_FG_TOGGLE),
+                (XINPUT_GAMEPAD_DPAD_UP, VK_PRESET_PREV),
+                (XINPUT_GAMEPAD_DPAD_DOWN, VK_PRESET_NEXT),
+            ] {
+                if pressed & button != 0 {
+                    out.push(key);
+                }
+            }
+            return;
+        }
+        if !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+            return;
+        }
+        for (button, key) in [
+            (XINPUT_GAMEPAD_DPAD_UP, VK_UP),
+            (XINPUT_GAMEPAD_DPAD_DOWN, VK_DOWN),
+            (XINPUT_GAMEPAD_DPAD_LEFT, VK_LEFT),
+            (XINPUT_GAMEPAD_DPAD_RIGHT, VK_RIGHT),
+            (XINPUT_GAMEPAD_A, VK_RETURN),
+            (XINPUT_GAMEPAD_B, VK_ESCAPE),
+        ] {
+            if pressed & button != 0 {
+                out.push(key);
+            }
+        }
+    }
 }
 
 /// The box's size in pixels.
@@ -705,11 +912,38 @@ impl Menu {
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        self.values[i] = item.values[next as usize].0.to_owned();
-        if item.live {
+        let value = item.values[next as usize].0.to_owned();
+        self.values[i] = value.clone();
+        if item.var == "VICTORY_PERF_PRESET" {
+            self.apply_preset(&value);
+        } else if item.live {
             self.apply_live(i);
         }
         self.note.clear();
+    }
+
+    /// The rows of a performance preset set as if each had been changed by
+    /// hand: the preset row itself stays the one picked.
+    fn apply_preset(&mut self, name: &str) {
+        let Some((_, rows)) = PRESETS.iter().find(|(n, _)| *n == name) else {
+            return;
+        };
+        for (var, value) in *rows {
+            let Some(i) = ITEMS.iter().position(|item| item.var == *var) else {
+                continue;
+            };
+            self.values[i] = (*value).to_owned();
+            if ITEMS[i].live {
+                self.apply_live(i);
+            }
+        }
+    }
+
+    /// The pad's LB+RB+D-pad: the performance preset before or after this one.
+    fn step_preset(&mut self, step: isize) {
+        if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_PERF_PRESET") {
+            self.change_and_save(i, step);
+        }
     }
 
     /// A setting the build reads at each use: changed in this run's environment at once.
@@ -726,7 +960,10 @@ impl Menu {
             }
         }
         if var == "VICTORY_PANEL" {
-            super::panel::show(value == "1");
+            super::panel::show_value(value);
+        }
+        if var == "VICTORY_FRAMEGEN_PAUSED" {
+            crate::framegen::set_paused(value == "1");
         }
     }
 
@@ -805,6 +1042,33 @@ impl Menu {
             return;
         }
         for vk in pressed {
+            // The pad's chords work whether the F1 menu is open or not.
+            if vk == VK_FG_TOGGLE {
+                let paused = !crate::framegen::paused();
+                crate::framegen::set_paused(paused);
+                self.note = if paused { "FRAME GENERATION PAUSED" } else { "FRAME GENERATION ON" }.to_owned();
+                self.changed = true;
+                continue;
+            }
+            if vk == VK_PRESET_PREV || vk == VK_PRESET_NEXT {
+                self.step_preset(if vk == VK_PRESET_PREV { -1 } else { 1 });
+                self.changed = true;
+                continue;
+            }
+            if vk == VK_PERF_PAGE {
+                let open = Self::open();
+                if open && self.page == Some(PERFORMANCE) {
+                    crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+                } else {
+                    crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                    self.page = Some(PERFORMANCE);
+                    // The first setting, after the BACK line.
+                    self.at = usize::from(!folder_items(PERFORMANCE).is_empty());
+                }
+                self.note.clear();
+                self.changed = true;
+                continue;
+            }
             let open = Self::open();
             // (Dolores) Esc in a folder goes back; on the first page it closes.
             if vk == VK_F1 || (open && vk == VK_ESCAPE && self.page.is_none()) {
@@ -1087,12 +1351,95 @@ mod tests {
         assert_eq!(&p[..3], &BACKGROUND);
     }
 
-    /// First cut on OP-lite: the menu offers exactly ASPECT RATIO and HUD SIZE.
+    /// The menu offers the graphics folder, the performance page and the
+    /// shadow/LOD switches ported from xmem.
     #[test]
-    fn first_cut_offers_aspect_and_hud_only() {
+    fn the_menu_offers_graphics_performance_and_shadows() {
         let vars: Vec<&str> = ITEMS.iter().map(|i| i.var).collect();
-        assert_eq!(vars, ["VICTORY_ASPECT", "VICTORY_HUD_LINES"]);
-        assert_eq!(FOLDERS.len(), 1);
+        for var in [
+            "VICTORY_ASPECT",
+            "VICTORY_HUD_LINES",
+            "VICTORY_PANEL",
+            "VICTORY_FRAMEGEN_PAUSED",
+            "VICTORY_PERF_PRESET",
+            "VICTORY_LATE_MOST",
+            "VICTORY_LOD_SCALE",
+            "VICTORY_SMALL_CULL",
+            "VICTORY_VEHICLE_LOD_BIAS",
+            "VICTORY_GRASS_SHADOWS",
+            "VICTORY_SHADOW_EXTRAS",
+            "VICTORY_LOW_SHADOWS",
+            "VICTORY_SHADOW_CASCADES",
+            "VICTORY_SHADOW_DIST",
+            "VICTORY_TREE_TESS",
+            "VICTORY_FOLIAGE_TIER",
+            "VICTORY_LOW_VOLUMETRIC",
+            "VICTORY_VOLUMETRIC_QUALITY",
+            "VICTORY_TREE_QUALITY",
+            "VICTORY_WORLD_DIST_SCALE",
+            "VICTORY_TESS_LOW",
+            "VICTORY_ITER_TIER",
+            "VICTORY_FRAMES_MOST",
+            "VICTORY_SWEEP_EVERY_MS",
+            "VICTORY_SWEEP_PRESSED_MS",
+            "VICTORY_KEEP_SHOWN",
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_BVH_HARDWARE",
+            "VICTORY_AMBIENT",
+            "VICTORY_AMBIENT_RT",
+        ] {
+            assert!(vars.contains(&var), "{var}");
+        }
+        assert_eq!(FOLDERS.len(), 4);
         assert_eq!(FOLDERS[0].0, "GRAPHICS");
+        assert_eq!(FOLDERS[PERFORMANCE].0, "PERFORMANCE");
+        assert_eq!(FOLDERS[2].0, "LIGHTING AND RT");
+        assert_eq!(FOLDERS[3].0, "SHADOWS AND LOD");
+    }
+
+    /// The pad's LB+RB+Start opens the performance page, the first setting
+    /// picked; the same chord closes it.
+    #[test]
+    fn the_pad_chord_opens_and_closes_the_performance_page() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, _file) = temp_settings("dolores-performance-page.txt");
+        let mut m = menu();
+        keys().lock().unwrap_or_else(|e| e.into_inner()).extend([VK_PERF_PAGE]);
+        m.frame();
+        assert!(Menu::open());
+        assert_eq!((m.page, m.at), (Some(PERFORMANCE), 1));
+        keys().lock().unwrap_or_else(|e| e.into_inner()).extend([VK_PERF_PAGE]);
+        m.frame();
+        assert!(!Menu::open());
+    }
+
+    /// A preset moves the rows it names; the pad's chord steps through them
+    /// and saves the pick at once.
+    #[test]
+    fn a_preset_sets_its_rows_and_the_pad_steps_them() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, file) = temp_settings("dolores-presets.txt");
+        let mut m = menu();
+        let preset = ITEMS.iter().position(|i| i.var == "VICTORY_PERF_PRESET").unwrap();
+        let lates = ITEMS.iter().position(|i| i.var == "VICTORY_LATE_MOST").unwrap();
+        let lod = ITEMS.iter().position(|i| i.var == "VICTORY_LOD_SCALE").unwrap();
+        let grass = ITEMS.iter().position(|i| i.var == "VICTORY_GRASS_SHADOWS").unwrap();
+        m.values[preset] = "performance".to_owned();
+        m.apply_preset("performance");
+        assert_eq!(m.values[lates], "384");
+        assert_eq!(m.values[lod], "0.35");
+        assert_eq!(m.values[grass], "0");
+        m.values[preset] = "balanced".to_owned();
+        m.apply_preset("balanced");
+        assert_eq!(m.values[lates], "512");
+        assert_eq!(m.values[lod], "0.5");
+        // LB+RB+D-pad Down from BALANCED (in the row's own order).
+        m.values[preset] = "balanced".to_owned();
+        m.step_preset(1);
+        assert_eq!(m.values[preset], "performance");
+        assert_eq!(m.values[lates], "384");
+        let text = std::fs::read_to_string(&file).expect("saved by the chord");
+        assert!(text.contains("VICTORY_PERF_PRESET=performance"), "{text}");
+        assert!(text.contains("VICTORY_LATE_MOST=384"), "{text}");
     }
 }

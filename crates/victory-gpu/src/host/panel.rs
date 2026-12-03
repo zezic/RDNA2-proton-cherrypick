@@ -166,9 +166,17 @@ fn mode_cell() -> &'static AtomicU8 {
     MODE.get_or_init(|| AtomicU8::new(initial_mode()))
 }
 
-/// Shows the full panel or hides it (the F1 settings menu's `VICTORY_PANEL`).
-pub(super) fn show(on: bool) {
-    mode_cell().store(if on { MODE_FULL } else { MODE_HIDDEN }, Ordering::Relaxed);
+/// Applies the F1 menu's `VICTORY_PANEL` value at once: full, compact or hidden.
+pub(super) fn show_value(value: &str) {
+    let mode = match value.trim() {
+        "compact" | "2" => MODE_COMPACT,
+        "0" | "off" | "false" => MODE_HIDDEN,
+        _ => MODE_FULL,
+    };
+    mode_cell().store(mode, Ordering::Relaxed);
+    if mode != MODE_HIDDEN {
+        last_visible_cell().store(mode, Ordering::Relaxed);
+    }
 }
 
 fn last_visible_cell() -> &'static AtomicU8 {

@@ -142,11 +142,16 @@ before `run.conf`, so they go in front of the command:
 
 ### In the game
 
-| Key | What |
+| Key / pad | What |
 |---|---|
-| F1 | Settings menu: aspect ratio, HUD size. Saved in `local/victory-settings.txt` |
+| F1 | Settings menu: graphics, performance, shadows/LOD, lighting/RT. Saved in `local/victory-settings.txt` |
 | F4 | Controls menu: rebind keys. Saved in `local/native-keys.txt` |
 | F7 | Pause FSR 3 frame generation (with `FFX_FG=1`) |
+| LB+RB+Back | Hide / show the statistics panel (a TV's client cannot send F3) |
+| LB+RB+Start | Open / close the Performance page of the F1 menu |
+| LB+RB+D-pad Up/Down | Previous / next performance preset (saved at once) |
+| LB+RB+Y | Pause / resume frame generation (the pad's F7) |
+| In the F1 menu: D-pad, A, B | Move, apply, back (no keyboard needed) |
 | Click / Left Alt | Take the mouse / give it back |
 
 ### Runtime switches added here
@@ -164,6 +169,22 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_FRAMETIME_DUMP=<file>` | CSV row per frame-rate summary |
 | `VICTORY_DEBUG_HUD=1` | Desktop HUD with the frame figures |
 | `VICTORY_DSTORAGE_CACHE_MB=<MB>` | Keep decoded DirectStorage results |
+| `VICTORY_LOD_SCALE=0.05..1.0` | World LOD distance: `scale*950+50` m (title 1.0 = 1,000 m; 0.35 = 382 m) |
+| `VICTORY_SMALL_CULL=<0.25..128>` | Small-object cull threshold; higher culls sooner |
+| `VICTORY_VEHICLE_LOD_BIAS=<−2..4>` | Distant vehicle LOD bias; higher picks simpler models sooner |
+| `VICTORY_LOW_SHADOWS=512│768│1024│1280│1536│2048` | Shadow-map resolution (lower is cheaper and shimmers more) |
+| `VICTORY_SHADOW_CASCADES=1..3` | Active shadow cascades (the title uses 4) |
+| `VICTORY_SHADOW_DIST=low` | No long extended/cascade shadows |
+| `VICTORY_GRASS_SHADOWS=0` | No grass shadow casters |
+| `VICTORY_SHADOW_EXTRAS=0` | No alpha-tinted or particle shadow casters |
+| `VICTORY_LOW_VOLUMETRIC=1` | 128 px / 7-mip volumetric map |
+| `VICTORY_VOLUMETRIC_QUALITY=0..3` | Volumetric raymarch and lighting quality |
+| `VICTORY_TREE_TESS=0`, `VICTORY_TREE_QUALITY=0..3`, `VICTORY_FOLIAGE_TIER=low` | Tree/foliage geometry and distance |
+| `VICTORY_TESS_LOW=1`, `VICTORY_ITER_TIER=0` | Tessellation quality and subsystem iterations |
+| `VICTORY_WORLD_DIST_SCALE=0.05..1.0` | Scales world LOD0/1/2 squared distances (riskiest site) |
+| `VICTORY_FRAMES_MOST=1..4` | Presents in the submit line (2 records the next frame while this one presents) |
+| `VICTORY_SWEEP_EVERY_MS`, `VICTORY_SWEEP_PRESSED_MS` | Sweep interval when there is room (15000) and when the card is full (1500) |
+| `VICTORY_KEEP_SHOWN=2` | A slot keeps a same-size texture while its replacement is made (measured fps win) |
 | `VICTORY_WIDE_COPY=1`, `VICTORY_WIDE_WORKERS=<n>`, `VICTORY_WIDE_CHUNK=<n>` | How large copies and refreshes spread over threads |
 | `VICTORY_SEND_SPARE_MB=<n>` | Spare send-buffer room |
 | `VICTORY_SHRINK_KEPT=1` | Give back room only a burst needed |

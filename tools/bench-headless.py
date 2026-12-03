@@ -79,9 +79,32 @@ def xtest(*args: str) -> None:
     run(" ".join([str(xtest_path()), *args]))
 
 
+def game_output() -> str:
+    """The Sway output the title's window is on (BENCH_OUTPUT forces one)."""
+    forced = ENV.get("BENCH_OUTPUT")
+    if forced:
+        return forced
+    try:
+        import json
+        tree = json.loads(run("swaymsg -t get_tree").stdout)
+    except Exception:
+        return "HEADLESS-1"
+    found: list[str] = []
+
+    def walk(node: dict, output: str | None = None) -> None:
+        output = node.get("output") or output
+        if node.get("name") == "VIctory" and output:
+            found.append(output)
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(child, output)
+
+    walk(tree)
+    return found[-1] if found else "HEADLESS-1"
+
+
 def shot(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    run(f"grim -o {ENV.get('BENCH_OUTPUT', 'HEADLESS-1')} {path}")
+    run(f"grim -o {game_output()} {path}")
     return path
 
 
@@ -189,9 +212,11 @@ def main() -> int:
             break
         time.sleep(2)
     time.sleep(4)
-    xtest("key", "Down", "80", "sleep", "200", "key", "Return", "80")
+    # Space is the title's INPUT_CONTEXT_A/FRONTEND_ACCEPT; Enter is accepted
+    # by the frontend but not by the account picker's player tile.
+    xtest("key", "Down", "80", "sleep", "200", "key", "space", "80")
     time.sleep(25)
-    xtest("key", "Return", "80")
+    xtest("key", "space", "80")
     time.sleep(6)
 
     # 2. Wait for the cutscene or the first heavy scene.
@@ -204,21 +229,25 @@ def main() -> int:
     if not cut:
         shot(OUT / f"{args.tag}-fail.png")
         print("no cutscene or game after", args.wait_gameplay, "s", flush=True)
+        if not args.no_stop:
+            stop_game()
         return 2
 
     if args.cutscene:
         print("recording the intro cutscene", flush=True)
     else:
-        # Hold Enter in bursts to skip the intro cutscene, until the minimap.
+        # Hold space in bursts to skip the intro cutscene, until the minimap.
         print("skipping the cutscene", flush=True)
         for i in range(30):
             if minimap(shot(OUT / f"{args.tag}-s{i}.png")):
                 break
-            xtest("keydown", "Return", "sleep", "1800", "keyup", "Return")
+            xtest("keydown", "space", "sleep", "1800", "keyup", "space")
             time.sleep(4)
         else:
             shot(OUT / f"{args.tag}-fail.png")
             print("the minimap was never seen", flush=True)
+            if not args.no_stop:
+                stop_game()
             return 2
 
     if args.prepare:

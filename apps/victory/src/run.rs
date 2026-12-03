@@ -338,6 +338,17 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size, native) };
     }
+    // The title's level-of-detail, culling, shadow, volumetric and foliage
+    // settings (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL,
+    // VICTORY_VEHICLE_LOD_BIAS, VICTORY_LOW_SHADOWS and the RAGE 9 switches;
+    // each off without it). Independent of the output size, so also applied
+    // when the title's own FidelityFX path sets that.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

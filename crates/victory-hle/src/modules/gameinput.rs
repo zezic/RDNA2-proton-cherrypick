@@ -1637,6 +1637,12 @@ mod host {
                     super::dualsense::pads,
                 );
             }
+            // The F1 settings menu takes the pad while it is open, as it takes
+            // the keyboard: its chords and navigation never reach the title.
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                self.pads[slot]?;
+                return Some(PadState::default());
+            }
             // Without focus a pad reads as connected and untouched
             // (`VICTORY_PAD_FOCUS=1`, off; from Coasting): no input from a pad
             // meant for another program, and no controller-lost screen.
@@ -1645,6 +1651,16 @@ mod host {
                 return Some(PadState::default());
             }
             let mut pad = self.pads[slot]?;
+            // A runtime chord (LB+RB + Start/Y/D-pad) drives our menu; the
+            // title does not see its second button. (The menu's own query
+            // reads XInput and still gets it.)
+            const CHORD: u32 = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER;
+            if pad.buttons & CHORD == CHORD {
+                pad.buttons &= !(XINPUT_GAMEPAD_START
+                    | XINPUT_GAMEPAD_Y
+                    | XINPUT_GAMEPAD_DPAD_UP
+                    | XINPUT_GAMEPAD_DPAD_DOWN);
+            }
             // A button tapped between two of the title's looks stays down
             // until it has looked.
             let down: Vec<u32> = (0..32).filter(|bit| pad.buttons & (1 << bit) != 0).collect();

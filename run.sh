@@ -32,7 +32,16 @@ for dev in /sys/bus/pci/devices/*; do
   fi
 done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
-export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+# Ray tracing on by default, unless the F1 menu saved a choice for it (the
+# settings file is applied by the runtime at start; run.conf and the command
+# line still override both). Without this check the environment default below
+# would always win over a saved row.
+if ! grep -q '^VICTORY_BVH_BUILDER=' "$state/victory-settings.txt" 2>/dev/null; then
+  export VICTORY_BVH_BUILDER=1
+fi
+if ! grep -q '^VICTORY_BVH_IN_PLACE=' "$state/victory-settings.txt" 2>/dev/null; then
+  export VICTORY_BVH_IN_PLACE=1
+fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")

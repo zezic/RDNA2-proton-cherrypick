@@ -310,15 +310,15 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
+/// Once every `sweep_every_ms()`, before a submission starts: lets go of what
+/// nothing names any more (copies of windows of title memory, staging
+/// buffers, host copies of textures the title fills).
 fn sweep() {
     // The in-place probe and census, if asked for.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last + sweep_every_ms()
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -332,6 +332,49 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// How often the sweep runs: rarely while there is room (15 s,
+/// `VICTORY_SWEEP_EVERY_MS`) and often while the card is pressed (1.5 s,
+/// `VICTORY_SWEEP_PRESSED_MS`). The old every-second sweep settled the card
+/// behind a sweep at nearly every present; under Proton the long frames from
+/// camera turns fell 14.0 to 5.7 a minute at the pressed interval and the
+/// rendered frame rate did not change (trustno1-coder d0a109c7, 3c4d13ec).
+fn sweep_every_ms() -> u64 {
+    fn asked(var: &str, default: u64) -> u64 {
+        std::env::var(var)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default, |n| n.clamp(250, 600_000))
+    }
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    static PRESSED: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| asked("VICTORY_SWEEP_EVERY_MS", 15_000));
+    let pressed = *PRESSED.get_or_init(|| asked("VICTORY_SWEEP_PRESSED_MS", 1_500));
+    // The same 80 % test the pool's spares use: the card's own use plus what
+    // the texture queue leaves free for render targets. Asked at most every
+    // 100 ms (a DXGI query per submission would not be free).
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = now_ms();
+    let at = AT.load(Ordering::Relaxed);
+    if (at == 0 || now.saturating_sub(at) >= 100)
+        && AT
+            .compare_exchange(at, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let full = host().and_then(|h| h.video_memory()).is_none_or(|[budget, used, ..]| {
+            budget == 0
+                || u128::from(used.saturating_add(crate::resource::targets_room_kept())) * 100
+                    >= u128::from(budget) * 80
+        });
+        FULL.store(full, Ordering::Relaxed);
+    }
+    if FULL.load(Ordering::Relaxed) {
+        pressed
+    } else {
+        every
+    }
 }
 
 /// `VICTORY_LOG_SUBMITS=1`: a line per submission sent ahead, with the
@@ -4308,7 +4351,7 @@ impl Host {
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(WHY_SYNC);

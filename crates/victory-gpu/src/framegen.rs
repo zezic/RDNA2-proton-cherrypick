@@ -719,6 +719,15 @@ pub(crate) fn paused() -> bool {
     PAUSED.load(Ordering::Relaxed)
 }
 
+/// The F1 menu's FRAME GENERATION row: the same switch F7 toggles.
+pub(crate) fn set_paused(value: bool) {
+    // (The start's `VICTORY_FRAMEGEN_PAUSED` is read once, before the first
+    // change: a row picked in the menu then wins.)
+    let _ = paused();
+    PAUSED.store(value, Ordering::Relaxed);
+    tracing::info!(paused = value, "frame generation {}", if value { "paused" } else { "on again" });
+}
+
 /// Whether a present with frame generation runs at once, after all the
 /// card's work ([`ahead`] off and not paused). Paused, a present is an
 /// ordinary one, sent ahead: F7 gives the frame rate back, not only the

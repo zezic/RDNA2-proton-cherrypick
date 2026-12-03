@@ -190,8 +190,17 @@ impl<'a> Lower<'a> {
                     let (low, high) = self.bvh_address(number);
                     // One look for the node's copy, before the branches: a
                     // node is 64 bytes on 64, so its first half lies in one
-                    // 64 KiB page whatever its kind.
-                    let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                    // 64 KiB page whatever its kind. Kinds 6 and 7 read no
+                    // node bytes, so they do not ask the host to fetch the
+                    // page either (trustno1-coder 371b6fb6).
+                    let k7 = self.s.m.i32(7);
+                    let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                    let k6 = self.s.m.i32(6);
+                    let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+                    let fault_guard = guard.map_or(reads_node, |active| {
+                        self.s.m.bin(c, Bin::And, active, reads_node)
+                    });
+                    let (handle, byte, mapped) = self.bvh_memory(low, high, Some(fault_guard));
                     Some(NodeAt::Memory {
                         handle,
                         byte,

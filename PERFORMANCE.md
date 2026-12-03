@@ -207,6 +207,59 @@ CP/join/bind-filter switches.
   GPU timestamps to split the long submission between those passes; the
   current runtime has only per-submission timestamps.
 
+## Handoff 3: graphics toggles, pad menu and off-screen light (2026-12-03)
+
+- **Pad menu.** `host/menu.rs` polls XInput on its 10 ms key thread. The
+  `LB+RB` chords work whether the menu is open or not: `+Start` opens/closes
+  the Performance page, `+D-pad Up/Down` steps the saved preset, `+Y` pauses
+  or resumes frame generation. While the menu is open the pad is taken from
+  the title (`gameinput.rs`), and D-pad/A/B move/apply/back in the menu.
+  `VICTORY_PANEL` accepts `full`, `compact` and `off` and changes at once.
+- **LOD/cull and RAGE 9 switches.** `crates/victory-loader/src/detail.rs`
+  (ported from VIctory-xmem `df5e808` + `95966c7`, formatting `2a63573`) adds
+  `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS` and
+  the 13 shadow/volumetric/foliage/world-distance switches. Every site is
+  byte-compared first; a different title build logs `differs` and is left
+  alone. All are off unless set, and may be set from the F1 menu's
+  PERFORMANCE and SHADOWS AND LOD pages. `VICTORY_LOD_SCALE` is kept at the
+  asked value by a 500 ms thread because the title writes 1.0 back.
+- **Presents in flight.** `VICTORY_FRAMES_MOST=2..4` lets the title record
+  the next frame while this one is presented (clankerVI `9fd1cd2`). The
+  default stays 1 so the measured frame-generation order is unchanged;
+  A/B it with the FG order check.
+- **Texture recheck.** `draw.rs` now drops a zero write watch before the
+  recheck schedule (xmem `114a947`): a texture that changed once is no
+  longer fingerprinted every frame from card memory.
+- **Sweep interval.** `host.rs sweep_every_ms` sweeps every 15 s while there
+  is room (`VICTORY_SWEEP_EVERY_MS`) and every 1.5 s while the card is at
+  80 % (`VICTORY_SWEEP_PRESSED_MS`, trustno1 `d0a109c7`/`3c4d13ec`). The
+  present path no longer settles the card for a sweep that would return.
+- **Keep the last texture.** `VICTORY_KEEP_SHOWN=2` lets a slot keep any
+  same-size texture while its replacement is made (foxhound `2f1fb79`).
+  Default stays 1.
+- **BVH node kinds.** `victory-shader/emit/intersect.rs` no longer fetches a
+  node's 64 KiB page for kinds 6/7, which read no node bytes (trustno1
+  `371b6fb6`).
+- **Off-screen light.** The title's diffuse GI is a screen-probe resolve;
+  with the structure builder off, rays all miss and `ambient.rs` fills a
+  screen-space estimate, so a light that leaves the screen loses its local
+  bounce. `VICTORY_BVH_BUILDER=1` runs the title's ray structures, and
+  `VICTORY_BVH_HARDWARE=1` uses the RDNA 2 ray accelerators for the node
+  test. This is the only path that gives world-space (off-screen) GI; it is
+  unmeasured here, so A/B it:
+  `VICTORY_BVH_BUILDER=1 VICTORY_BVH_HARDWARE=1` against the ambient
+  stand-in, same save and time of day.
+- **Shadow flicker.** VKtory has no sunset-specific report, but the same
+  shape (a one-frame dropout every ~30 frames, downstream of the target-less
+  passes) is measured there on a boat-cutscene face and a static night
+  shadow. The xmem switches give workarounds, not a fix: first try
+  `VICTORY_GRASS_SHADOWS=0` and `VICTORY_SHADOW_EXTRAS=0` (alpha-tested
+  foliage and particles are the classic low-sun instabilities), then
+  `VICTORY_LOW_SHADOWS=2048` for the quality direction. Lower resolution,
+  fewer cascades and `VICTORY_SHADOW_DIST=low` shorten or destabilize long
+  shadows rather than stabilize them.
+
+
 ## Still open
 
 - 60 fps at 1080p on this title with this card was not reached. It is bounded
