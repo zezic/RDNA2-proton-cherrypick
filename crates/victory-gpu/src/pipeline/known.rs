@@ -540,6 +540,11 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Worker count shared by standalone and pre-game pipeline preparation.
+pub fn preparation_jobs() -> usize {
+    super::prepared::jobs()
+}
+
 pub fn prepare_start() -> std::io::Result<()> {
     super::prepared::warm()?;
     Ok(())

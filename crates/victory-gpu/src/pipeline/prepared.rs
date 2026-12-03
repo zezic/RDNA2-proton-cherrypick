@@ -236,7 +236,11 @@ pub(super) fn jobs() -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let memory = crate::host::available_physical_ram()
         .map_or(4, |n| (n.saturating_sub(8 << 30) / (768 << 20)) as usize);
-    memory.min(cpus / 2).clamp(1, 10)
+    default_jobs(cpus, memory)
+}
+
+fn default_jobs(cpus: usize, memory: usize) -> usize {
+    memory.min(cpus / 2).clamp(1, 16)
 }
 
 pub(super) fn warm() -> io::Result<()> {

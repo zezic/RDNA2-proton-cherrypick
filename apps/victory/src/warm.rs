@@ -14,6 +14,12 @@ use victory_hle::known_pipelines as known;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(45);
 
+/// A worker that has not named its first pipeline by then did not start.
+/// Its start (the catalogue read, the card opened) is no pipeline's time:
+/// ten started at once took 55 s each, and with one limit for both the first
+/// pipeline of each was listed as warm-bad and the title no longer made it.
+const STARTING: Duration = Duration::from_secs(300);
+
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
@@ -45,8 +51,7 @@ pub fn run(
     these_file: Option<PathBuf>,
 ) -> Result<()> {
     let dir = folder()?;
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(known::preparation_jobs).max(1);
     if these.is_some() || these_file.is_some() {
         return make(&dir, these.as_deref(), these_file.as_deref(), jobs);
     }
@@ -589,8 +594,17 @@ fn start_worker(dir: &Path, these: &[usize], jobs: usize) -> Result<Child> {
 /// need not mean the process exited. Poll the pipe and the process separately;
 /// the no-progress deadline covers *both* and does not wait for a debugger.
 fn checkpoint_worker(
+    worker: Child,
+    each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(Vec<usize>, String)>> {
+    checkpoint_worker_within(worker, each, STARTING, LONGEST)
+}
+
+fn checkpoint_worker_within(
     mut worker: Child,
     mut each: impl FnMut(usize, f64, bool),
+    starting: Duration,
+    longest: Duration,
 ) -> Result<Option<(Vec<usize>, String)>> {
     use std::ffi::c_void;
     use std::io::Read;
@@ -614,6 +628,8 @@ fn checkpoint_worker(
     let mut line = Vec::new();
     let mut active: HashSet<usize> = HashSet::new();
     let mut last = Instant::now();
+    // Whether the worker has named a pipeline: until then it is starting.
+    let mut heard = false;
     let mut status = None;
     loop {
         let mut available = 0u32;
@@ -644,6 +660,7 @@ fn checkpoint_worker(
                                 active.insert(index);
                             }
                             last = Instant::now();
+                            heard = true;
                         }
                         Some("made") => {
                             if let (Some(index), Some(ms), Some(valid)) = (
@@ -654,6 +671,7 @@ fn checkpoint_worker(
                                 active.remove(&index);
                                 each(index, ms, valid == "1");
                                 last = Instant::now();
+                                heard = true;
                             }
                         }
                         _ => (),
@@ -672,15 +690,16 @@ fn checkpoint_worker(
         } else {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if last.elapsed() >= LONGEST {
+        if last.elapsed() >= if heard { longest } else { starting } {
             // No blocking wait after TerminateProcess: a debugger can hold a
             // faulting thread suspended even during its last instructions.
             if worker.try_wait()?.is_none() {
                 worker.kill().context("stopping unresponsive warm worker")?;
             }
+            anyhow::ensure!(heard, "a warm worker did not start in {} s", starting.as_secs());
             return Ok(Some((
                 active.into_iter().collect(),
-                format!("unresponsive for {} s", LONGEST.as_secs()),
+                format!("unresponsive for {} s", longest.as_secs()),
             )));
         }
     }
