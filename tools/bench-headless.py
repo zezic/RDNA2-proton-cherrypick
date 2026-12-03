@@ -105,7 +105,35 @@ def game_output() -> str:
 def shot(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     run(f"grim -o {game_output()} {path}")
+    try:
+        ok = path.stat().st_size > 0
+    except OSError:
+        ok = False
+    if not ok:
+        # A Punktfunk gamescope session has the title as the focused X window
+        # and no Sway output of its own: grab that window instead.
+        out = run("xprop -root GAMESCOPE_FOCUSED_WINDOW").stdout
+        m = re.search(r"=\s*(\d+)", out)
+        if m:
+            run(f"import -display {ENV.get('DISPLAY', ':0')} -window 0x{int(m.group(1)):x} {path}")
     return path
+
+
+def rgp_capture(trigger: Path, before: set[Path], timeout: int = 120) -> Path | None:
+    """Touches the RADV trigger and waits for the new .rgp file."""
+    trigger.parent.mkdir(parents=True, exist_ok=True)
+    trigger.touch()
+    print(f"RGP: trigger {trigger} touched; waiting for the trace", flush=True)
+    end = time.time() + timeout
+    while time.time() < end:
+        new = [p for p in trigger.parent.glob("*.rgp") if p not in before]
+        if new:
+            newest = max(new, key=lambda p: p.stat().st_mtime)
+            print(f"RGP: capture {newest}", flush=True)
+            return newest
+        time.sleep(2)
+    print("RGP: no .rgp file appeared", flush=True)
+    return None
 
 
 def minimap(path: Path) -> bool:
@@ -121,8 +149,10 @@ def minimap(path: Path) -> bool:
         return False
     crop = im[900:1040, 30:335]
     mean = crop.mean(axis=(0, 1))
-    # Map water: blue dominant, clearly brighter in blue than red.
-    return bool(mean[2] > 105 and mean[2] - mean[0] > 40 and mean[2] > mean[1])
+    # Map water: blue dominant, clearly brighter in blue than red. The
+    # Punktfunk gamescope capture is a little less saturated than the Sway
+    # one was (21-22 in blue over red on gameplay, 14 on the map).
+    return bool(mean[2] > 100 and mean[2] - mean[0] > 15 and mean[2] > mean[1])
 
 
 def last_stats(log: Path) -> dict:
@@ -172,8 +202,10 @@ def main() -> int:
     ap.add_argument("--extra", default="", help="more VAR=value arguments")
     ap.add_argument("--exe", default="", help="victory.exe to run (default: the built one)")
     ap.add_argument("--wait-gameplay", type=int, default=360)
+    ap.add_argument("--wait-start", type=int, default=180, help="seconds to wait for the account picker/menu (a cold warm can take much longer)")
     ap.add_argument("--no-stop", action="store_true")
     ap.add_argument("--strict-map", action="store_true", help="fail if the minimap is never recognised")
+    ap.add_argument("--rgp", action="store_true", help="capture one RADV/RGP trace at the heavy scene")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -185,6 +217,15 @@ def main() -> int:
         stop_game()
 
     env = dict(ENV)
+    rgp_trigger = Path("/tmp/victory-rgp-trigger")
+    rgp_before: set[Path] = set()
+    if args.rgp:
+        rgp_before = set(Path("/tmp").glob("*.rgp"))
+        if rgp_trigger.exists():
+            rgp_trigger.unlink()
+        env["MESA_VK_TRACE"] = "rgp"
+        env["MESA_VK_TRACE_TRIGGER"] = str(rgp_trigger)
+        env.setdefault("RADV_THREAD_TRACE_BUFFER_SIZE", str(64 << 20))
     if args.exe:
         env["EXE"] = str(Path(args.exe).resolve())
     extra = args.extra
@@ -207,9 +248,12 @@ def main() -> int:
 
     t0 = time.time()
     # 1. The title reaches its account picker or menu at 100 fps and few draws.
-    while time.time() - t0 < 180:
+    while time.time() - t0 < args.wait_start:
         s = last_stats(log)
-        if s.get("fps", 0) > 90 and 8 <= s.get("draws", 999) < 50:
+        # The account picker runs at the title's 60 Hz in the Punktfunk
+        # session (100 fps on the old Sway output); accept either, and the
+        # 4-draw picker as well as the 8-49-draw main menu.
+        if s.get("fps", 0) > 50 and s.get("draws", 999) < 50:
             break
         time.sleep(2)
     time.sleep(4)
@@ -236,11 +280,20 @@ def main() -> int:
 
     if args.cutscene:
         print("recording the intro cutscene", flush=True)
+        if args.rgp:
+            rgp_capture(rgp_trigger, rgp_before)
+            if not args.no_stop:
+                stop_game()
+            return 0
     else:
         # Hold space in bursts to skip the intro cutscene, until the minimap.
         print("skipping the cutscene", flush=True)
         for i in range(30):
             if minimap(shot(OUT / f"{args.tag}-s{i}.png")):
+                break
+            # The map heuristic is water-specific; a dry area is still the
+            # world. Four bursts of Space have skipped the intro by then.
+            if i >= 4 and last_stats(log).get("draws", 0) > 300:
                 break
             xtest("keydown", "space", "sleep", "1800", "keyup", "space")
             time.sleep(4)
@@ -251,6 +304,12 @@ def main() -> int:
                 if not args.no_stop:
                     stop_game()
                 return 2
+
+    if args.rgp:
+        rgp_capture(rgp_trigger, rgp_before)
+        if not args.no_stop:
+            stop_game()
+        return 0
 
     if args.prepare:
         print("preparing: playing to create the title's pipelines", flush=True)
