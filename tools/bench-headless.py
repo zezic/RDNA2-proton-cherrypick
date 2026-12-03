@@ -185,12 +185,17 @@ def stop_game(wait: int = 25) -> None:
             break
         time.sleep(1)
     run("pkill -f '[v]ictory.*\\.exe run'")
+    # A title that does not take the term (Wine can hold it) must not keep
+    # the next run from starting.
+    time.sleep(2)
+    run("pkill -KILL -f '[v]ictory.*\\.exe run'")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True, help="name of this run's files")
     ap.add_argument("--scale", default="0.85", help="render scale (0.5 to 1.0)")
+    ap.add_argument("--output", default="1920x1080", help="output size (1920x1080 or 2560x1440)")
     ap.add_argument("--dur", type=int, default=40, help="seconds to record")
     ap.add_argument("--settle", type=int, default=5, help="seconds after the scene begins")
     ap.add_argument("--drive", action="store_true", help="hold the accelerator while recording")
@@ -239,11 +244,11 @@ def main() -> int:
         extra += f" VICTORY_PREPARE=1 VICTORY_PREPARE_QUIET={args.prepare_quiet}"
     cmd = (
         f"cd {ROOT} && ./run.sh play VICTORY_ONE_PAD=1 VICTORY_FULLSCREEN=1 "
-        f"VICTORY_FULLSCREEN_RES=1920x1080 VICTORY_OUTPUT=1920x1080 "
+        f"VICTORY_FULLSCREEN_RES={args.output} VICTORY_OUTPUT={args.output} "
         f"VICTORY_RENDER_SCALE={args.scale} VICTORY_FRAMETIME_DUMP=1 "
         f"VICTORY_DEBUG_HUD=1 {extra} > {log} 2>&1"
     )
-    print(f"launch: tag={args.tag} scale={args.scale} exe={env.get('EXE', 'built')}", flush=True)
+    print(f"launch: tag={args.tag} scale={args.scale} output={args.output} exe={env.get('EXE', 'built')}", flush=True)
     proc = subprocess.Popen(["bash", "-lc", cmd], env=env, start_new_session=True)
 
     t0 = time.time()
@@ -292,8 +297,9 @@ def main() -> int:
             if minimap(shot(OUT / f"{args.tag}-s{i}.png")):
                 break
             # The map heuristic is water-specific; a dry area is still the
-            # world. Four bursts of Space have skipped the intro by then.
-            if i >= 4 and last_stats(log).get("draws", 0) > 300:
+            # world. Twelve bursts of Space have skipped the intro even where
+            # the LOD is high and the fade-in takes longer than four.
+            if i >= 12 and last_stats(log).get("draws", 0) > 300:
                 break
             xtest("keydown", "space", "sleep", "1800", "keyup", "space")
             time.sleep(4)
