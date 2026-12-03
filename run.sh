@@ -39,9 +39,6 @@ for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 if ! grep -q '^VICTORY_BVH_BUILDER=' "$state/victory-settings.txt" 2>/dev/null; then
   export VICTORY_BVH_BUILDER=1
 fi
-if ! grep -q '^VICTORY_BVH_IN_PLACE=' "$state/victory-settings.txt" 2>/dev/null; then
-  export VICTORY_BVH_IN_PLACE=1
-fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
@@ -81,6 +78,13 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# In-place title memory follows ray tracing: the title may write BVH pages
+# only while the builder runs. With builder off, the README's RT-off pair is
+# builder=0 and in-place=0; an explicit in-place variable still wins.
+if [ -z "${VICTORY_BVH_IN_PLACE:-}" ]; then
+  builder=${VICTORY_BVH_BUILDER:-$(sed -n 's/^VICTORY_BVH_BUILDER=//p' "$state/victory-settings.txt" 2>/dev/null | tr -d '\r' | tail -n1)}
+  if [ "$builder" = 0 ]; then export VICTORY_BVH_IN_PLACE=0; else export VICTORY_BVH_IN_PLACE=1; fi
+fi
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # Keyboard and mouse (Vertex's native controls): the title's own PC controls in GTA V's PC layout,
 # with modifier combinations (Ctrl+E), the mouse moving the map's cursor as far as it went, WASD
