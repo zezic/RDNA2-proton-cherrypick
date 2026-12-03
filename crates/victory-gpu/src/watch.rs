@@ -1961,6 +1961,44 @@ fn rest() -> std::time::Duration {
 thread_local! {
     /// [`rest`], for what this thread asks.
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// Optional `VICTORY_HOT_OPEN` threshold override for unit tests.
+    static TEST_HOT_OPEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Frames an opened hot block stays unguarded before re-checking (`RECHECK` in `macbox-gdk`).
+const HOT_RECHECK_FRAMES: u64 = 128;
+
+/// Ported from `0xjohnnydev/macbox-gdk`: `VICTORY_HOT_OPEN=<k>` (`k` in `2..=64`,
+/// default off): a view block that faults on `k` consecutive frames stays open
+/// (unguarded, copied each ask without `VirtualProtect` + page fault) for
+/// `HOT_RECHECK_FRAMES` frames before re-protecting.
+fn hot_open() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(k) = TEST_HOT_OPEN.get() {
+        return Some(k).filter(|k| (2..=64).contains(k));
+    }
+    static K: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        let k = std::env::var("VICTORY_HOT_OPEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|k| (2..=64).contains(k));
+        if let Some(k) = k {
+            tracing::info!(
+                k,
+                recheck_frames = HOT_RECHECK_FRAMES,
+                "VICTORY_HOT_OPEN: blocks faulting on k consecutive frames stay open without re-guarding"
+            );
+        }
+        k
+    })
+}
+
+struct OpenedEntry {
+    at: crate::clock::Instant,
+    frame: u64,
+    streak: u32,
+    hot_until: u64,
 }
 
 struct Guards {
@@ -1987,14 +2025,11 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
-    /// Blocks opened by a write fault, and when ([`rest`]). Behind a lock of
-    /// its own: faults note in it holding [`GUARDS`] shared.
+    /// Blocks opened by a write fault, and when ([`rest`]) plus optional
+    /// `VICTORY_HOT_OPEN` frame-streak state. Behind a lock of its own:
+    /// faults note in it holding [`GUARDS`] shared.
     opened: Mutex<
-        std::collections::HashMap<
-            usize,
-            crate::clock::Instant,
-            std::hash::BuildHasherDefault<PageHash>,
-        >,
+        std::collections::HashMap<usize, OpenedEntry, std::hash::BuildHasherDefault<PageHash>>,
     >,
 }
 
@@ -2006,27 +2041,75 @@ impl Guards {
             .any(|&(first, last)| (first..last).contains(&block))
     }
 
-    /// Whether `block` is left open for now: the title has just written it.
+    /// Whether `block` is left open for now: the title has just written it,
+    /// or `VICTORY_HOT_OPEN` kept it open as a continuously written hot block.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        if rest.is_zero() {
+        let has_hot = hot_open().is_some();
+        if rest.is_zero() && !has_hot {
             return false;
         }
-        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        opened.get(&block).is_some_and(|at| at.elapsed() < rest)
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = opened.get_mut(&block) else {
+            return false;
+        };
+        if !rest.is_zero() && entry.at.elapsed() < rest {
+            return true;
+        }
+        if has_hot && entry.hot_until != 0 {
+            let f = crate::frame::current();
+            if f < entry.hot_until {
+                return true;
+            }
+            entry.hot_until = 0;
+            entry.streak = 0;
+        }
+        false
     }
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
+        let k = hot_open();
+        let f = if k.is_some() {
+            crate::frame::current()
+        } else {
+            0
+        };
+        let now = crate::clock::Instant::now();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
             let keep = std::time::Duration::from_millis(50);
-            opened.retain(|_, at| at.elapsed() < keep);
+            opened.retain(|_, e| e.at.elapsed() < keep || (k.is_some() && f < e.hot_until));
             if opened.len() >= MANY {
                 opened.clear();
             }
         }
-        opened.insert(block, crate::clock::Instant::now());
+        let entry = opened.entry(block).or_insert(OpenedEntry {
+            at: now,
+            frame: f,
+            streak: 0,
+            hot_until: 0,
+        });
+        entry.at = now;
+        if let Some(k) = k {
+            if entry.streak == 0 || f > entry.frame.saturating_add(2) {
+                entry.streak = 1;
+            } else if f > entry.frame {
+                entry.streak = entry.streak.saturating_add(1);
+            }
+            entry.frame = f;
+            if entry.streak >= k {
+                entry.hot_until = f.saturating_add(HOT_RECHECK_FRAMES);
+            }
+        }
+    }
+
+    /// Clears opened/hot-streak tracking for `[first, last)`.
+    fn forget_opened(&self, first: usize, last: usize) {
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if !opened.is_empty() {
+            opened.retain(|&b, _| !(first..last).contains(&b));
+        }
     }
 }
 
@@ -2858,6 +2941,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         }
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    g.forget_opened(first, last);
     g.protected.clear_range(first, last);
     g.clean.clear_range(first, last);
     PUBLISHED.clear_range(first, last);
@@ -2898,6 +2982,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     g.absent.clear_range(first, end);
     g.held.clear_range(first, end);
     PUBLISHED.clear_range(first, end);
+    g.forget_opened(first, end);
     if !g.foreign.is_empty() {
         let mut after = g.foreign.split_off(&end);
         let _ = g.foreign.split_off(&first);
@@ -2955,6 +3040,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
         g.held.clear_range(first, last);
         PUBLISHED.clear_range(first, last);
         g.aliased.clear_range(first, last);
+        g.forget_opened(first, last);
         if !g.foreign.is_empty() {
             let mut after = g.foreign.split_off(&last);
             let _ = g.foreign.split_off(&first);
