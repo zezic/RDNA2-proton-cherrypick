@@ -5038,14 +5038,24 @@ fn kin(old: &View, new: &View) -> Kin {
 /// `VICTORY_KEEP_SHOWN=2` (foxhound 2f1fb79): measured 19.9/17.1 ->
 /// 22.9/20.2 fps (median/slowest tenth) from this setting alone; the other
 /// three settings in that commit raised the median but dropped the tenth.
-fn keep_shown() -> u8 {
-    static SET: OnceLock<u8> = OnceLock::new();
-    *SET.get_or_init(|| {
-        std::env::var("VICTORY_KEEP_SHOWN")
+fn keep_shown_cell() -> &'static std::sync::atomic::AtomicU8 {
+    static SET: OnceLock<std::sync::atomic::AtomicU8> = OnceLock::new();
+    SET.get_or_init(|| {
+        let n = std::env::var("VICTORY_KEEP_SHOWN")
             .ok()
             .and_then(|v| v.trim().parse::<u8>().ok())
-            .map_or(1, |n| n.min(2))
+            .map_or(1, |n| n.min(2));
+        std::sync::atomic::AtomicU8::new(n)
     })
+}
+
+fn keep_shown() -> u8 {
+    keep_shown_cell().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The F1 menu's KEEP LAST TEXTURE row: read at each slot rewrite, so live.
+pub(crate) fn set_keep_shown(n: u8) {
+    keep_shown_cell().store(n.min(2), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Slots that showed a texture and were written with a view of another,

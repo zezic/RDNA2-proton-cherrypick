@@ -34,6 +34,7 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -168,15 +169,43 @@ fn parse(set: &str) -> Set {
     }
 }
 
+/// A {@link Set} in an atomic word: tag in the high 32 bits, f32 bits below.
+fn pack(set: Set) -> u64 {
+    match set {
+        Set::Off => 0,
+        Set::Estimate(v) => (1u64 << 32) | u64::from(v.to_bits()),
+        Set::Constant(v) => (2u64 << 32) | u64::from(v.to_bits()),
+    }
+}
+
+fn unpack(word: u64) -> Set {
+    match word >> 32 {
+        0 => Set::Off,
+        1 => Set::Estimate(f32::from_bits(word as u32)),
+        _ => Set::Constant(f32::from_bits(word as u32)),
+    }
+}
+
+fn initial_set() -> Set {
+    match parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_else(|_| "0.8".into())) {
+        // With the band asked for and no share, the band's level.
+        Set::Off => rt_band().map_or(Set::Off, |b| Set::Estimate(b.level)),
+        set => set,
+    }
+}
+
+fn set_cell() -> &'static AtomicU64 {
+    static SET: OnceLock<AtomicU64> = OnceLock::new();
+    SET.get_or_init(|| AtomicU64::new(pack(initial_set())))
+}
+
 fn set() -> Set {
-    static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| {
-        match parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_else(|_| "0.8".into())) {
-            // With the band asked for and no share, the band's level.
-            Set::Off => rt_band().map_or(Set::Off, |b| Set::Estimate(b.level)),
-            set => set,
-        }
-    })
+    unpack(set_cell().load(Ordering::Relaxed))
+}
+
+/// The F1 menu's AMBIENT ESTIMATE row: the next resolve uses the new share.
+pub(crate) fn refresh() {
+    set_cell().store(pack(initial_set()), Ordering::Relaxed);
 }
 
 /// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>[,<level>]`; unset:
@@ -193,23 +222,35 @@ pub(crate) struct Band {
     level: f32,
 }
 
+fn initial_band() -> Option<Band> {
+    let asked = std::env::var("VICTORY_AMBIENT_RT").ok().or_else(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER")
+            .is_some_and(|v| v == "1")
+            .then(|| "0.7,1.5".to_owned())
+    });
+    let band = parse_band(&asked?)?;
+    tracing::info!(
+        least = band.least,
+        most = band.most,
+        level = band.level,
+        "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)"
+    );
+    Some(band)
+}
+
+fn band_cell() -> &'static Mutex<Option<Band>> {
+    static SET: OnceLock<Mutex<Option<Band>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(initial_band()))
+}
+
 pub(crate) fn rt_band() -> Option<Band> {
-    static SET: OnceLock<Option<Band>> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let asked = std::env::var("VICTORY_AMBIENT_RT").ok().or_else(|| {
-            std::env::var_os("VICTORY_BVH_BUILDER")
-                .is_some_and(|v| v == "1")
-                .then(|| "0.7,1.5".to_owned())
-        });
-        let band = parse_band(&asked?)?;
-        tracing::info!(
-            least = band.least,
-            most = band.most,
-            level = band.level,
-            "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)"
-        );
-        Some(band)
-    })
+    *band_cell().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The F1 menu's KEEP TRACED LIGHT row: the next resolve uses the new band.
+pub(crate) fn refresh_band() {
+    let band = initial_band();
+    *band_cell().lock().unwrap_or_else(|e| e.into_inner()) = band;
 }
 
 fn parse_band(set: &str) -> Option<Band> {

@@ -215,6 +215,11 @@ CP/join/bind-filter switches.
   or resumes frame generation. While the menu is open the pad is taken from
   the title (`gameinput.rs`), and D-pad/A/B move/apply/back in the menu.
   `VICTORY_PANEL` accepts `full`, `compact` and `off` and changes at once.
+  Rows tagged `LIVE` change the running game immediately: the panel, frame
+  generation, lates/presents in flight, both sweep intervals, keep-shown and
+  the ambient level/band. The `PERFORMANCE PRESET` row says `MIXED`: its
+  runtime rows change now, its LOD/shadow rows apply at the next start. All
+  other rows save immediately and apply next start.
 - **LOD/cull and RAGE 9 switches.** `crates/victory-loader/src/detail.rs`
   (ported from VIctory-xmem `df5e808` + `95966c7`, formatting `2a63573`) adds
   `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS` and

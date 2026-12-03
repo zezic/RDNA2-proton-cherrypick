@@ -798,14 +798,24 @@ const RUNS_MOST: usize = 64;
 /// lets the title record the next frame while this one is still presented
 /// (clankerVI 9fd1cd2); off (1) unless asked, so the frame generation order
 /// is the measured one.
-fn frames_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_FRAMES_MOST")
+fn frames_most_cell() -> &'static std::sync::atomic::AtomicUsize {
+    static MOST: OnceLock<std::sync::atomic::AtomicUsize> = OnceLock::new();
+    MOST.get_or_init(|| {
+        let n = std::env::var("VICTORY_FRAMES_MOST")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(1, |n| n.clamp(1, 4))
+            .map_or(1, |n| n.clamp(1, 4));
+        std::sync::atomic::AtomicUsize::new(n)
     })
+}
+
+fn frames_most() -> usize {
+    frames_most_cell().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The F1 menu's PRESENTS IN FLIGHT row: read at each present, so live.
+pub(crate) fn set_frames_most(n: usize) {
+    frames_most_cell().store(n.clamp(1, 4), std::sync::atomic::Ordering::Relaxed);
 }
 
 thread_local! {

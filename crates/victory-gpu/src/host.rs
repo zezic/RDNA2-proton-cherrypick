@@ -5,7 +5,7 @@
 //! ([`Flight`]); ours that have to see their result are waited for
 //! ([`Host::execute`]).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
@@ -340,17 +340,43 @@ fn sweep() {
 /// behind a sweep at nearly every present; under Proton the long frames from
 /// camera turns fell 14.0 to 5.7 a minute at the pressed interval and the
 /// rendered frame rate did not change (trustno1-coder d0a109c7, 3c4d13ec).
+/// A sweep interval from the environment, clamped to a usable range.
+fn sweep_ms_asked(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default, |n| n.clamp(250, 600_000))
+}
+
+fn sweep_every_cell() -> &'static AtomicU64 {
+    static EVERY: OnceLock<AtomicU64> = OnceLock::new();
+    EVERY.get_or_init(|| AtomicU64::new(sweep_ms_asked("VICTORY_SWEEP_EVERY_MS", 15_000)))
+}
+
+fn sweep_pressed_cell() -> &'static AtomicU64 {
+    static PRESSED: OnceLock<AtomicU64> = OnceLock::new();
+    PRESSED.get_or_init(|| AtomicU64::new(sweep_ms_asked("VICTORY_SWEEP_PRESSED_MS", 1_500)))
+}
+
+/// The F1 menu's SWEEP WHEN IDLE row: read at each submission, so live.
+pub(crate) fn set_sweep_every_ms(ms: u64) {
+    sweep_every_cell().store(ms.clamp(250, 600_000), Ordering::Relaxed);
+}
+
+/// The F1 menu's SWEEP WHEN FULL row.
+pub(crate) fn set_sweep_pressed_ms(ms: u64) {
+    sweep_pressed_cell().store(ms.clamp(250, 600_000), Ordering::Relaxed);
+}
+
+/// How often the sweep runs: rarely while there is room (15 s,
+/// `VICTORY_SWEEP_EVERY_MS`) and often while the card is pressed (1.5 s,
+/// `VICTORY_SWEEP_PRESSED_MS`). The old every-second sweep settled the card
+/// behind a sweep at nearly every present; under Proton the long frames from
+/// camera turns fell 14.0 to 5.7 a minute at the pressed interval and the
+/// rendered frame rate did not change (trustno1-coder d0a109c7, 3c4d13ec).
 fn sweep_every_ms() -> u64 {
-    fn asked(var: &str, default: u64) -> u64 {
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(default, |n| n.clamp(250, 600_000))
-    }
-    static EVERY: OnceLock<u64> = OnceLock::new();
-    static PRESSED: OnceLock<u64> = OnceLock::new();
-    let every = *EVERY.get_or_init(|| asked("VICTORY_SWEEP_EVERY_MS", 15_000));
-    let pressed = *PRESSED.get_or_init(|| asked("VICTORY_SWEEP_PRESSED_MS", 1_500));
+    let every = sweep_every_cell().load(Ordering::Relaxed);
+    let pressed = sweep_pressed_cell().load(Ordering::Relaxed);
     // The same 80 % test the pool's spares use: the card's own use plus what
     // the texture queue leaves free for render targets. Asked at most every
     // 100 ms (a DXGI query per submission would not be free).
@@ -2481,14 +2507,24 @@ mod relay_tests {
 /// slots (2^18 to 2^20 a view heap, `descriptor::host::dynamic_slots`) and
 /// memory are runtime pools, and a heap whose slots run out refuses tables
 /// ("no free dynamic descriptor slots" in the log). (PedroRBC 1fbd812.)
-fn late_most() -> usize {
-    static ON: OnceLock<usize> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_LATE_MOST")
+fn late_most_cell() -> &'static AtomicUsize {
+    static MOST: OnceLock<AtomicUsize> = OnceLock::new();
+    MOST.get_or_init(|| {
+        let n = std::env::var("VICTORY_LATE_MOST")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(256, |n| n.clamp(64, 1024))
+            .map_or(256, |n| n.clamp(64, 1024));
+        AtomicUsize::new(n)
     })
+}
+
+fn late_most() -> usize {
+    late_most_cell().load(Ordering::Relaxed)
+}
+
+/// The F1 menu's LATES IN FLIGHT row: read at each submission, so live.
+pub(crate) fn set_late_most(n: usize) {
+    late_most_cell().store(n.clamp(64, 1024), Ordering::Relaxed);
 }
 
 struct PlacedFlight {

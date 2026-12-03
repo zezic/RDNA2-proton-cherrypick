@@ -154,6 +154,10 @@ before `run.conf`, so they go in front of the command:
 | In the F1 menu: D-pad, A, B | Move, apply, back (no keyboard needed) |
 | Click / Left Alt | Take the mouse / give it back |
 
+Rows tagged **LIVE** change the running game immediately. The preset says
+**MIXED** (its runtime rows now, its LOD/shadow rows next start). Everything
+else saves at once and applies at the next start.
+
 ### Runtime switches added here
 
 They are all off unless noted. Put them in `run.conf` or after the mode.

@@ -12,6 +12,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+pub(crate) use behind::set_frames_most;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(

@@ -93,25 +93,26 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FRAMEGEN_PAUSED", label: "FRAME GENERATION", values: &[("0", "ON"), ("1", "PAUSED")], live: true },
     // A bundle of the rows below, chosen at once: the pad's LB+RB+D-pad.
     Item { var: "VICTORY_PERF_PRESET", label: "PERFORMANCE PRESET", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
-    // The submission relay's depth (`host.rs late_most`): read once at start.
-    Item { var: "VICTORY_LATE_MOST", label: "LATES IN FLIGHT", values: &[("512", "512"), ("384", "384 (CLANKER)"), ("256", "256 (BUILD DEFAULT)")], live: false },
+    // The submission relay's depth (`host.rs late_most`): read at each
+    // submission, so the menu applies it at once.
+    Item { var: "VICTORY_LATE_MOST", label: "LATES IN FLIGHT", values: &[("512", "512"), ("384", "384 (CLANKER)"), ("256", "256 (BUILD DEFAULT)")], live: true },
     // Presents in the line (`queue/behind.rs`): 2 overlaps the next frame's
     // record with this present; the FG order was measured at 1.
-    Item { var: "VICTORY_FRAMES_MOST", label: "PRESENTS IN FLIGHT", values: &[("1", "1"), ("2", "2 (PIPELINE)"), ("3", "3"), ("4", "4")], live: false },
+    Item { var: "VICTORY_FRAMES_MOST", label: "PRESENTS IN FLIGHT", values: &[("1", "1"), ("2", "2 (PIPELINE)"), ("3", "3"), ("4", "4")], live: true },
     // The sweep interval (`host.rs sweep_every_ms`): rarer keeps the card's
     // staging and textures longer; the pressed interval applies under pressure.
-    Item { var: "VICTORY_SWEEP_EVERY_MS", label: "SWEEP WHEN IDLE (MS)", values: &[("15000", "15000 (DEFAULT)"), ("8000", "8000"), ("5000", "5000"), ("1000", "1000 (OLD)")], live: false },
-    Item { var: "VICTORY_SWEEP_PRESSED_MS", label: "SWEEP WHEN FULL (MS)", values: &[("1500", "1500 (DEFAULT)"), ("8000", "8000")], live: false },
+    Item { var: "VICTORY_SWEEP_EVERY_MS", label: "SWEEP WHEN IDLE (MS)", values: &[("15000", "15000 (DEFAULT)"), ("8000", "8000"), ("5000", "5000"), ("1000", "1000 (OLD)")], live: true },
+    Item { var: "VICTORY_SWEEP_PRESSED_MS", label: "SWEEP WHEN FULL (MS)", values: &[("1500", "1500 (DEFAULT)"), ("8000", "8000")], live: true },
     // What a slot keeps showing while a new texture is made (foxhound 2f1fb79).
-    Item { var: "VICTORY_KEEP_SHOWN", label: "KEEP LAST TEXTURE", values: &[("1", "1 (SAME KIND)"), ("2", "2 (ANY SAME SIZE)"), ("0", "0 (NONE)")], live: false },
+    Item { var: "VICTORY_KEEP_SHOWN", label: "KEEP LAST TEXTURE", values: &[("1", "1 (SAME KIND)"), ("2", "2 (ANY SAME SIZE)"), ("0", "0 (NONE)")], live: true },
     // The title's traced indirect light: the structure builder makes its rays
     // hit the world (off-screen lights included); the card's node test runs
     // the intersections on the ray accelerators.
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY-TRACED GLOBAL GI", values: &[("", "AS LAUNCHED"), ("1", "ON (BUILDER)"), ("0", "OFF (AMBIENT STAND-IN)")], live: false },
     Item { var: "VICTORY_BVH_HARDWARE", label: "HARDWARE RAY TESTS", values: &[("", "AS LAUNCHED"), ("1", "ON (RDNA RAY UNITS)"), ("0", "OFF (INLINE)")], live: false },
     // The stand-in's share of the screen-space estimate, when the builder is off.
-    Item { var: "VICTORY_AMBIENT", label: "AMBIENT ESTIMATE", values: &[("0.8", "0.8 (DEFAULT)"), ("1.0", "1.0"), ("0.5", "0.5"), ("0", "OFF (TITLE'S OWN)")], live: false },
-    Item { var: "VICTORY_AMBIENT_RT", label: "KEEP TRACED LIGHT", values: &[("", "AS LAUNCHED"), ("0", "OFF (NO BAND)"), ("0.7,1.5", "BAND 0.7-1.5")], live: false },
+    Item { var: "VICTORY_AMBIENT", label: "AMBIENT ESTIMATE", values: &[("0.8", "0.8 (DEFAULT)"), ("1.0", "1.0"), ("0.5", "0.5"), ("0", "OFF (TITLE'S OWN)")], live: true },
+    Item { var: "VICTORY_AMBIENT_RT", label: "KEEP TRACED LIGHT", values: &[("", "AS LAUNCHED"), ("0", "OFF (NO BAND)"), ("0.7,1.5", "BAND 0.7-1.5")], live: true },
     // The title's LOD and cull settings (`loader/detail.rs`, xmem df5e808):
     // read once at start, and kept at the value asked for.
     Item { var: "VICTORY_LOD_SCALE", label: "WORLD LOD SCALE", values: &[("1.0", "1.0 (TITLE)"), ("0.5", "0.5"), ("0.35", "0.35 (HYDRA)"), ("0.25", "0.25"), ("0.1", "0.1")], live: false },
@@ -888,10 +889,18 @@ impl Menu {
                     let item = &ITEMS[i];
                     let value = &self.values[i];
                     let changed = *value != self.started[i];
+                    let tag = if item.live {
+                        seg(GREEN, " LIVE")
+                    } else if item.var == "VICTORY_PERF_PRESET" {
+                        // (Its runtime rows change now; its LOD/shadow rows wait.)
+                        seg(AMBER, " MIXED")
+                    } else {
+                        String::new()
+                    };
                     seg(TEXT, &format!(" {:<29} ", item.label))
                         + &seg(VALUE, &format!("< {} >", shown_value(item, value)))
                         + &if changed { seg(AMBER, " *") } else { String::new() }
-                        + &if item.live { seg(GREEN, " LIVE") } else { String::new() }
+                        + &tag
                 }
             };
             let line = if row == self.at { char::from(PICKED).to_string() + &line } else { line };
@@ -905,7 +914,7 @@ impl Menu {
         let about = if self.page.is_none() && picked == Some(Entry::Action(RESET)) { ABOUT_RESET } else { [""; 3] };
         out.extend(about.iter().map(|l| if l.is_empty() { String::new() } else { seg(QUIET, l) }));
         out.push(if self.note.is_empty() {
-            seg(QUIET, "* CHANGED: APPLIES AT THE NEXT START UNLESS LIVE")
+            seg(QUIET, "* CHANGED: GREEN LIVE = NOW; OTHERS NEXT START")
         } else {
             seg(AMBER, &self.note)
         });
@@ -971,6 +980,37 @@ impl Menu {
         }
         if var == "VICTORY_FRAMEGEN_PAUSED" {
             crate::framegen::set_paused(value == "1");
+        }
+        if var == "VICTORY_LATE_MOST" {
+            if let Ok(n) = value.parse::<usize>() {
+                crate::host::set_late_most(n);
+            }
+        }
+        if var == "VICTORY_FRAMES_MOST" {
+            if let Ok(n) = value.parse::<usize>() {
+                crate::queue::set_frames_most(n);
+            }
+        }
+        if var == "VICTORY_SWEEP_EVERY_MS" {
+            if let Ok(n) = value.parse::<u64>() {
+                crate::host::set_sweep_every_ms(n);
+            }
+        }
+        if var == "VICTORY_SWEEP_PRESSED_MS" {
+            if let Ok(n) = value.parse::<u64>() {
+                crate::host::set_sweep_pressed_ms(n);
+            }
+        }
+        if var == "VICTORY_KEEP_SHOWN" {
+            if let Ok(n) = value.parse::<u8>() {
+                crate::descriptor::host::set_keep_shown(n);
+            }
+        }
+        if var == "VICTORY_AMBIENT" || var == "VICTORY_AMBIENT_RT" {
+            if var == "VICTORY_AMBIENT_RT" {
+                crate::ambient::refresh_band();
+            }
+            crate::ambient::refresh();
         }
     }
 
@@ -1418,6 +1458,26 @@ mod tests {
         keys().lock().unwrap_or_else(|e| e.into_inner()).extend([VK_PERF_PAGE]);
         m.frame();
         assert!(!Menu::open());
+    }
+
+    /// The rows the runtime can change at once are marked LIVE.
+    #[test]
+    fn the_safe_runtime_rows_are_live() {
+        let live: Vec<&str> = ITEMS.iter().filter(|i| i.live).map(|i| i.var).collect();
+        assert_eq!(
+            live,
+            [
+                "VICTORY_PANEL",
+                "VICTORY_FRAMEGEN_PAUSED",
+                "VICTORY_LATE_MOST",
+                "VICTORY_FRAMES_MOST",
+                "VICTORY_SWEEP_EVERY_MS",
+                "VICTORY_SWEEP_PRESSED_MS",
+                "VICTORY_KEEP_SHOWN",
+                "VICTORY_AMBIENT",
+                "VICTORY_AMBIENT_RT",
+            ]
+        );
     }
 
     /// A preset moves the rows it names; the pad's chord steps through them
