@@ -95,6 +95,10 @@ impl Marker {
         // SAFETY: a mapped upload buffer of `size` bytes this ring owns.
         let pixels = unsafe { std::slice::from_raw_parts_mut(*bytes, self.size as usize) };
         pixels.fill(0);
+        // The direct path composites this marker as UI. Black cells must cover the scene too.
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
         for bit in 0..(COLUMNS * ROWS) {
             if patterned >> bit & 1 == 0 {
                 continue;

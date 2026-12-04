@@ -13,3 +13,58 @@ index 08b9e266..2041ac09 100644
              {
                  VkDeviceSize useable_size =
                      device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 2c6e9c7e..f293945b 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -178,6 +178,7 @@ struct dxgi_vk_swap_chain
+
+     bool debug_latency;
+     bool swapchain_maintenance1;
++    bool wait_before_queue_present;
+
+     struct
+     {
+@@ -2482,7 +2483,13 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
+         image_barrier[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+         image_barrier[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+-        image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
++        /* The user back buffer was written by the application's own commands
++         * (render target, UAV, copy), not by a blit: make every prior write
++         * available before this blit reads it. With srcAccessMask 0 and
++         * srcStageMask BLIT, RADV may read a stale image (two presents per
++         * app present, the second showing an older frame). */
++        image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++        image_barrier[1].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+         image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+         image_barrier[1].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+         image_barrier[1].oldLayout = user_backbuffer->common_layout;
+@@ -3110,6 +3117,10 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
+             vk_prepend_struct(&present_info, &timings_info);
+     }
+
++    /* Complete writes to the acquired image before the WSI hands it to XWayland. */
++    if (chain->wait_before_queue_present)
++        dxgi_vk_swap_chain_drain_internal_blit_semaphore(chain, chain->present.internal_blit_count);
++
+     vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
+     VKD3D_REGION_BEGIN(queue_present);
+     vr = VK_CALL(vkQueuePresentKHR(vk_queue, &present_info));
+@@ -3895,6 +3906,7 @@ static HRESULT dxgi_vk_swap_chain_init_frame_rate_limiter(struct dxgi_vk_swap_ch
+ static HRESULT dxgi_vk_swap_chain_init(struct dxgi_vk_swap_chain *chain, IDXGIVkSurfaceFactory *pFactory,
+         const DXGI_SWAP_CHAIN_DESC1 *pDesc, struct d3d12_command_queue *queue)
+ {
++    char env[16];
+     HRESULT hr;
+
+     chain->IDXGIVkSwapChain_iface.lpVtbl = &dxgi_vk_swap_chain_vtbl;
+@@ -3902,6 +3914,8 @@ static HRESULT dxgi_vk_swap_chain_init(struct dxgi_vk_swap_chain *chain, IDXGIVk
+     chain->internal_refcount = 1;
+     chain->queue = queue;
+     chain->desc = *pDesc;
++    chain->wait_before_queue_present =
++            vkd3d_get_env_var("VKD3D_WAIT_BEFORE_QUEUE_PRESENT", env, sizeof(env)) && !strcmp(env, "1");
+
+     chain->swapchain_maintenance1 =
+             queue->device->device_info.swapchain_maintenance1_features.swapchainMaintenance1 == VK_TRUE;

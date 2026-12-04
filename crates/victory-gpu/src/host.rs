@@ -7806,6 +7806,8 @@ struct Presenter {
     /// Composes the interface over the direct path's generated and real frames.
     direct_composer: Option<crate::compose::Composer>,
     direct_composer_failed: bool,
+    /// A latency semaphore credit reserved for the next swap-chain image.
+    direct_credit: bool,
     /// Lists copying the direct path's real frame into the back buffer.
     direct_copies: Vec<(HostList, u64)>,
     /// The frame and slot whose real present the direct path deferred.
@@ -7816,6 +7818,44 @@ struct Presenter {
     last_flight: u64,
     /// When the last present was sent, for the adaptive residency interval.
     last_present: Option<std::time::Instant>,
+}
+
+impl Presenter {
+    fn wait_direct_image(&mut self, frame: u64) -> bool {
+        let Some(event) = self.direct.as_ref().and_then(|fg| fg.direct_latency_event()) else {
+            return true;
+        };
+        if self.direct_credit {
+            return true;
+        }
+        // SAFETY: the direct presenter owns the waitable handle.
+        let result = unsafe { WaitForSingleObject(event, 200) };
+        if result == WAIT_OBJECT_0 {
+            self.direct_credit = true;
+            return true;
+        }
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!(frame, result = result.0, "direct present: latency wait failed; image skipped");
+        }
+        false
+    }
+
+    fn direct_image_presented(
+        &mut self,
+        frame: u64,
+        index: u32,
+        kind: &'static str,
+        status: windows::core::HRESULT,
+    ) {
+        // An occluded or failed call queues no image and leaves the credit available.
+        if status == windows::Win32::Foundation::S_OK {
+            self.direct_credit = false;
+            if fg_trace_presents() {
+                tracing::info!(frame, index, kind, "fg_present");
+            }
+        }
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -8473,6 +8513,10 @@ impl Host {
                 }
             }
         }
+        // The generated path and its plain fallback share the first image's credit.
+        if !p.wait_direct_image(frame) {
+            return None;
+        }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -8790,6 +8834,9 @@ impl Host {
             // one's.
             let shown = traced.then(|| unsafe { p.swap_chain.GetLastPresentCount() }.unwrap_or(0));
             let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
+            if p.direct.is_some() {
+                p.direct_image_presented(frame, index, "plain", status);
+            }
             if let Some(fg) = &p.framegen {
                 fg.wait_presented(&p.swap_chain);
             }
@@ -8863,21 +8910,10 @@ impl Host {
             direct,
             direct_composer,
             direct_composer_failed,
-            deferred,
             format,
             ..
         } = p;
         let fg = direct.as_mut()?;
-        // The images of the previous app frame may still be queued: do not
-        // rewrite their back buffer before the swap chain has room again.
-        if let Some(event) = fg.direct_latency_event()
-            && unsafe { WaitForSingleObject(event, 200) } != WAIT_OBJECT_0
-        {
-            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                tracing::warn!("FidelityFX frame generation (direct): the frame latency wait timed out");
-            }
-        }
         let same_size =
             [desc.Width as u32, desc.Height] == display && rect == [0, 0, display[0], display[1]];
         let rgba8 = |f: DXGI_FORMAT| {
@@ -9107,21 +9143,18 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::replay::record::present(texture, state);
         let mut showing = crate::timeline::span("the host's Present");
+        // Let the back-buffer writes finish before DXGI queues its present blit.
+        settle_for_present();
         let started = std::time::Instant::now();
         // SAFETY: our swap chain; its current buffer holds G+U.
         let status =
             unsafe { swap_chain.Present(crate::framegen::DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0)) };
         crate::framegen::direct_presented(true, started.elapsed().as_micros() as u64);
+        p.direct_image_presented(frame, gen_index, "gen", status);
         if status == windows::Win32::Foundation::S_OK {
-            if crate::host::fg_trace_presents() {
-                tracing::info!(frame, index = gen_index, kind = "gen", "fg_present");
-            }
-            if !crate::framegen::defer_real() {
-                let presented = self.present_real(p, frame, i, true, &mut showing);
-                showing.end();
-                return Some(presented.then_some(false));
-            }
-            *deferred = Some((frame, i));
+            // Pace the real image between generated images. Two immediate
+            // presents can let the compositor skip the generated image.
+            p.deferred = Some((frame, i));
             crate::framegen::deferred(flown);
             showing.end();
             return Some(Some(false));
@@ -9136,7 +9169,9 @@ impl Host {
         });
         let failed = status.is_err();
         if failed {
-            fg.present_failed(swap_chain, status.0 as u32);
+            if let Some(fg) = &mut p.direct {
+                fg.present_failed(&p.swap_chain, status.0 as u32);
+            }
         }
         crate::framegen::direct_broken();
         let presented = self.present_real(p, frame, i, !failed, &mut showing);
@@ -9153,34 +9188,35 @@ impl Host {
         generated: bool,
         showing: &mut crate::timeline::Span,
     ) -> bool {
-        if !self.copy_real(p, slot) {
+        if !p.wait_direct_image(frame) {
+            crate::framegen::direct_broken();
+            return false;
+        }
+        let Some(index) = self.copy_real(p, slot, frame) else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(frame, "FidelityFX frame generation (direct): a real frame not copied to the back buffer; not presented");
             });
             return false;
-        }
+        };
+        // Let the back-buffer writes finish before DXGI queues its present blit.
+        settle_for_present();
         let started = std::time::Instant::now();
         // SAFETY: our swap chain; its current buffer holds R.
-        if crate::host::fg_trace_presents() {
-            let index = unsafe { p.swap_chain.GetCurrentBackBufferIndex() };
-            tracing::info!(frame, index, kind = "real", "fg_present");
-        }
         let status = unsafe {
             p.swap_chain
                 .Present(crate::framegen::DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0))
         };
+        p.direct_image_presented(frame, index, "real", status);
         crate::framegen::direct_presented(false, started.elapsed().as_micros() as u64);
         Self::after_present(p, frame, Some(started), status, generated, "real", showing)
     }
 
     // On the host queue right before its Present, so DXGI's current back buffer is the one written.
-    fn copy_real(&self, p: &mut Presenter, slot: usize) -> bool {
-        let Some(real) = p.direct.as_ref().and_then(|fg| fg.real_texture(slot)) else {
-            return false;
-        };
+    fn copy_real(&self, p: &mut Presenter, slot: usize, frame: u64) -> Option<u32> {
+        let real = p.direct.as_ref()?.real_texture(slot)?;
         let finished = FINISHED.load(Ordering::Acquire);
-        let Some(i) = p
+        let i = p
             .direct_copies
             .iter()
             .position(|(_, flown)| *flown <= finished)
@@ -9189,18 +9225,15 @@ impl Host {
                 list.close();
                 p.direct_copies.push((list, 0));
                 Some(p.direct_copies.len() - 1)
-            })
-        else {
-            return false;
-        };
+            })?;
         let copy = &p.direct_copies[i].0;
         copy.reset();
         // SAFETY: our swap chain, an open list and textures it keeps.
+        let index = unsafe { p.swap_chain.GetCurrentBackBufferIndex() };
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 copy.close();
-                return false;
+                return None;
             };
             copy.keep(&real);
             copy.keep(&back);
@@ -9211,6 +9244,7 @@ impl Host {
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list.CopyResource(&back, &real);
+            crate::mark::draw(self, copy, &back, (p.width, p.height), frame, index);
             list.ResourceBarrier(&[crate::host::transition(
                 &back,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -9219,7 +9253,7 @@ impl Host {
         }
         copy.close();
         p.direct_copies[i].1 = self.execute_own(copy);
-        true
+        Some(index)
     }
 
     /// After every real present, plain or direct; `generated`: frame generation was armed for it.
@@ -9362,6 +9396,7 @@ impl Host {
                 direct,
                 direct_composer: None,
                 direct_composer_failed: false,
+                direct_credit: false,
                 direct_copies: Vec::new(),
                 deferred: None,
                 last_flight: 0,

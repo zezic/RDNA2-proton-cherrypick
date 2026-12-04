@@ -1507,20 +1507,6 @@ pub(crate) const DIRECT_BUFFERS: u32 = 3;
 /// sync interval: the pacing comes from where the present sits in the queue.
 pub(crate) const DIRECT_SYNC_INTERVAL: u32 = 0;
 
-/// Whether the real frame is deferred into the next frame's submissions.
-/// At 15 fps and below the deferred image can land after the next generated
-/// one, so those present the real frame immediately after the generated one.
-pub(crate) fn defer_real() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let ms = std::env::var("VICTORY_FRAME_INTERVAL_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite());
-        ms.is_none_or(|ms| ms < 60.0)
-    })
-}
-
 fn direct_failure(code: u32, what: &str) {
     if DIRECT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::debug!(
@@ -1902,6 +1888,13 @@ impl Presentation {
                 latency = 6,
                 "FidelityFX frame generation (direct): VKD3D_SWAPCHAIN_LATENCY_FRAMES set"
             );
+        }
+        // On XWayland, a present can expose the previous contents of a reused
+        // image unless the Vulkan blit has finished before the WSI handoff.
+        const WAIT_FOR_BLIT: &str = "VKD3D_WAIT_BEFORE_QUEUE_PRESENT";
+        if std::env::var_os(WAIT_FOR_BLIT).is_none() {
+            // SAFETY: Windows locks its environment block.
+            unsafe { std::env::set_var(WAIT_FOR_BLIT, "1") };
         }
         // SAFETY: a live queue.
         let frequency = unsafe { queue.GetTimestampFrequency() }.unwrap_or(0);
