@@ -2424,6 +2424,16 @@ impl Presentation {
         rect: [u32; 4],
         frame: u64,
     ) -> bool {
+        // Light frames (the title's videos, loading screens and menus) are
+        // not interpolated: FSR has no scene to generate from there, and a
+        // generated frame on one is a jump against the video's own cadence.
+        if crate::frame::light_frames() {
+            take_inputs();
+            velocity::take();
+            velocity::take_hudless();
+            self.disable(chain);
+            return false;
+        }
         // An upscale's inputs when the title makes one (Series S), else the
         // velocity pass's (Series X, which lays the world on the frame itself),
         // with the frame before its HUD draw.
