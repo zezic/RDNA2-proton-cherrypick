@@ -2496,6 +2496,7 @@ impl Presentation {
             tracing::info!(
                 frame,
                 render = ?input.frame.render,
+                frame_time_ms = input.frame.frame_time_ms,
                 "FidelityFX frame generation (direct): first upscale inputs"
             );
         }

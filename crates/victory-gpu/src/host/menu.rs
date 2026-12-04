@@ -91,6 +91,12 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATISTICS PANEL", values: &[("", "AS PLAYED"), ("1", "FULL"), ("compact", "COMPACT"), ("0", "HIDDEN")], live: true },
     // The same switch F7 toggles (`framegen.rs`): the pad's LB+RB+Y.
     Item { var: "VICTORY_FRAMEGEN_PAUSED", label: "FRAME GENERATION", values: &[("0", "ON"), ("1", "PAUSED")], live: true },
+    // Our frame clock (`victory-gpu`'s `frame`): a raw cap for every frame,
+    // so frame generation has a steady base to double (50 ms: 20 -> 40).
+    Item { var: "VICTORY_FRAME_INTERVAL_MS", label: "FRAME CAP", values: &[("", "TITLE'S OWN"), ("50", "20 FPS (STABLE 40 FG)"), ("33.333", "30 FPS"), ("16.667", "60 FPS")], live: false },
+    // FidelityFX's sharpening (`victory-hle`'s `fidelityfx`): the title's own
+    // when unset; higher is sharper and rings more.
+    Item { var: "VICTORY_FFX_SHARPEN", label: "FSR SHARPNESS", values: &[("", "TITLE'S OWN"), ("0.5", "0.5"), ("0.8", "0.8 (SHARP)"), ("1.0", "1.0 (MAX)"), ("off", "OFF")], live: false },
     // A bundle of the rows below, chosen at once: the pad's LB+RB+D-pad.
     Item { var: "VICTORY_PERF_PRESET", label: "PERFORMANCE PRESET", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
     // The submission relay's depth (`host.rs late_most`): read at each
@@ -649,7 +655,10 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                 if ours {
                     pad.presses(&mut pressed);
                 } else {
-                    pad = PadHeld::default();
+                    // The streamed output's window is not the title's: the
+                    // pad's chords still drive our menu, as LB+RB+Back does
+                    // the panel (they do not need the window in front).
+                    pad.presses(&mut pressed);
                 }
                 if !pressed.is_empty() {
                     keys().lock().unwrap_or_else(|e| e.into_inner()).extend(pressed);
@@ -680,20 +689,23 @@ impl PadHeld {
                 break;
             }
         }
+        const CHORD: u16 = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER;
         let pressed = buttons & !self.buttons;
+        let began = buttons & CHORD == CHORD && self.buttons & CHORD != CHORD;
         self.buttons = buttons;
         if pressed == 0 {
             return;
         }
-        const CHORD: u16 = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER;
         if buttons & CHORD == CHORD {
+            // A button held before the chord (Start first, then LB+RB) is not
+            // a new press: take it when the chord became complete too.
             for (button, key) in [
                 (XINPUT_GAMEPAD_START, VK_PERF_PAGE),
                 (XINPUT_GAMEPAD_Y, VK_FG_TOGGLE),
                 (XINPUT_GAMEPAD_DPAD_UP, VK_PRESET_PREV),
                 (XINPUT_GAMEPAD_DPAD_DOWN, VK_PRESET_NEXT),
             ] {
-                if pressed & button != 0 {
+                if pressed & button != 0 || (began && buttons & button != 0) {
                     out.push(key);
                 }
             }

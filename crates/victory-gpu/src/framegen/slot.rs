@@ -107,6 +107,12 @@ impl Slot {
         (aim + self.delta).clamp(F_LEAST, F_MOST)
     }
 
+    /// The smoothed interval between real frames, in milliseconds, once
+    /// learned from their landings.
+    pub(crate) fn period_ms(&self) -> Option<f64> {
+        self.period_ms
+    }
+
     /// The unit count the real frame is due at; `u64::MAX` leaves it to the title's present or the idle look.
     pub(crate) fn sent(&mut self, fg: u64, units: u64, now: Instant) -> u64 {
         let width = self.base.map(|b| units.saturating_sub(b));

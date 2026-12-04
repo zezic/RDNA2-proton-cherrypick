@@ -165,6 +165,9 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | Switch | Effect |
 |---|---|
 | `VICTORY_FPS=<n>` | Pace light frames to *n* fps |
+| `VICTORY_FRAME_INTERVAL_MS=<ms>` | Our raw frame clock: every frame at that interval (50: 20 fps, for a stable 40 with frame generation) |
+| `VICTORY_FFX_SHARPEN=<0.0..1.0\|off>` | FSR sharpness in place of the title's own (higher is sharper; `off` turns its sharpening pass off) |
+| `VICTORY_FSR_4K=quality\|balanced\|performance` | Series X FSR 4 at the 3840x2160 frontend; see the 4K FSR entry |
 | `VICTORY_OUTPUT_SIZE`, `VICTORY_ASPECT`, `VICTORY_HUD_LINES` | Any output size and aspect on Series X |
 | `VICTORY_LOD_BIAS=<levels>` | Extra texture LOD bias for upscaled output |
 | `VICTORY_FIDELITYFX_HOST=1` | The PC upscaler serves the title's own FidelityFX profile |

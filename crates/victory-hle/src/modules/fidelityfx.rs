@@ -632,6 +632,15 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+    if let Some(sharpening) = asked_sharpening() {
+        match sharpening {
+            Sharpening::Off => dispatch.settings[0] = 0,
+            Sharpening::Level(level) => {
+                dispatch.settings[0] = 1;
+                dispatch.settings[1] = level.to_bits();
+            }
+        }
+    }
     if context.is_null() {
         once!(warn, "FidelityFX dispatch arrived without a context");
         return PARAMETER;
@@ -782,6 +791,36 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// `VICTORY_FFX_SHARPEN=<0.0..1.0|off>`: the FSR upscaler's sharpness in
+/// place of what the title asks. The title's own is kept when unset; `off`
+/// turns its sharpening pass off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sharpening {
+    Off,
+    Level(f32),
+}
+
+fn sharpening_from(spec: &str) -> Option<Sharpening> {
+    let spec = spec.trim();
+    if spec == "off" || spec == "0" {
+        return Some(Sharpening::Off);
+    }
+    let level = spec.parse::<f32>().ok()?;
+    (level.is_finite() && (0.0..=1.0).contains(&level)).then_some(Sharpening::Level(level))
+}
+
+fn asked_sharpening() -> Option<Sharpening> {
+    static ASKED: OnceLock<Option<Sharpening>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let spec = std::env::var("VICTORY_FFX_SHARPEN").ok()?;
+        let sharpening = sharpening_from(&spec);
+        if sharpening.is_none() {
+            tracing::warn!(spec, "VICTORY_FFX_SHARPEN: expected 0.0 to 1.0, or off; the title's own kept");
+        }
+        sharpening
+    })
 }
 
 /// What frame generation needs of an upscaling (`settings` in the order of
@@ -942,6 +981,17 @@ mod tests {
         assert!(f.reset);
         assert_eq!(f.camera, [0.1, 0.0, 0.0, 1.0]);
         assert_eq!(f.flags, 0b110);
+    }
+
+    #[test]
+    fn sharpening_reads_a_level_or_off() {
+        assert_eq!(sharpening_from("0.8"), Some(Sharpening::Level(0.8)));
+        assert_eq!(sharpening_from(" 1 "), Some(Sharpening::Level(1.0)));
+        assert_eq!(sharpening_from("off"), Some(Sharpening::Off));
+        assert_eq!(sharpening_from("0"), Some(Sharpening::Off));
+        assert_eq!(sharpening_from("1.1"), None);
+        assert_eq!(sharpening_from("-0.1"), None);
+        assert_eq!(sharpening_from("sharp"), None);
     }
 
     #[test]
