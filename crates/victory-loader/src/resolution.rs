@@ -403,28 +403,47 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
             println!("resolution: VICTORY_OUTPUT left out, the output size patch sets the output");
         }
     } else if let Some((w, h)) = output {
-        // (`VICTORY_UI_PLANE`, on at 1920x1080 unless 0; 1280x720 with
-        // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
-        // its own 3840x2160 plane over the scene, as Series S draws it, so the
-        // HUD keeps its 4K proportions instead of growing with fewer lines.
-        let split_code = ui_plane::requested(
+        // (`VICTORY_UI_PLANE`, on at 1920x1080 and 2560x1440 unless 0;
+        // 1280x720 with `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The
+        // interface on its own 3840x2160 plane over the scene, as Series S
+        // draws it, so the HUD keeps its 4K proportions instead of growing
+        // with fewer lines.
+        let wanted = ui_plane::requested(
             (w, h),
             std::env::var_os("VICTORY_UI_PLANE").as_deref(),
             std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
             std::env::var_os("VICTORY_PLANES").as_deref(),
-        )
-        .then(|| ui_plane::output_code(w, h))
-        .flatten()
-        .filter(|_| unsafe {
-            [&OUTPUT, &POOL_CHECK, &ui_plane::POOL]
-                .iter()
-                .all(|site| matches(base, size, site) == Patched::Done)
-        });
+        );
+        let split_code = wanted
+            .then(|| ui_plane::output_code(w, h))
+            .flatten()
+            .filter(|_| unsafe {
+                [&OUTPUT, &POOL_CHECK, &ui_plane::POOL]
+                    .iter()
+                    .all(|site| matches(base, size, site) == Patched::Done)
+            });
         if let Some(code) = split_code {
             let value = format!("{w}x{h} scene, 3840x2160 interface");
             asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
             asked.push((&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec(), value.clone()));
             asked.push((&OUTPUT, code, value));
+        } else if wanted
+            && (w, h) == (2560, 1440)
+            && unsafe {
+                matches(base, size, &ui_plane::DEFAULTS) == Patched::Done
+                    && matches(base, size, &ui_plane::POOL_SIZE) == Patched::Done
+            }
+            && let Some(stub) = ui_plane::code_page(&ui_plane::defaults_stub(3840, 2160))
+        {
+            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
+            asked.push((
+                &ui_plane::POOL_SIZE,
+                ui_plane::pool_size_code(ui_plane::pool_size((w, h), (3840, 2160))),
+                value.clone(),
+            ));
+            asked.push((&ui_plane::DEFAULTS, ui_plane::defaults_code(stub), value.clone()));
+            asked.push((&OUTPUT, ui_plane::plain_output_code(w, h), value));
         } else {
             asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
             if (w, h) != (3840, 2160) {
