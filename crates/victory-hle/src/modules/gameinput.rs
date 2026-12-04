@@ -1637,6 +1637,9 @@ mod host {
                     super::dualsense::pads,
                 );
             }
+            if let Some(pad) = self.pads[slot] {
+                victory_gpu::external::pad_buttons(pad.buttons as u16);
+            }
             // The F1 settings menu takes the pad while it is open, as it takes
             // the keyboard: its chords and navigation never reach the title.
             if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {

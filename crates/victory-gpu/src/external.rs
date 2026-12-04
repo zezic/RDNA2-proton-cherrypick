@@ -4,7 +4,7 @@
 //! and the host list itself.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
@@ -14,6 +14,21 @@ use crate::object::This;
 
 static HOST_FIDELITYFX: AtomicBool = AtomicBool::new(false);
 static UPSCALER_VERSION: OnceLock<String> = OnceLock::new();
+/// The pad's buttons the title's own input path last resolved (the host pad,
+/// with a DualSense over HID included), for the menu's `LB+RB` chords: the
+/// physical XInput state need not carry them.
+static PAD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+/// Records the pad's buttons for the menu's chords (`victory_hle`'s pad).
+pub fn pad_buttons(buttons: u16) {
+    PAD_BUTTONS.store(u32::from(buttons), Ordering::Relaxed);
+}
+
+/// The pad's buttons for the menu's chords, 0 when the title has not read
+/// the pad yet (the menu then reads XInput itself).
+pub(crate) fn pad_buttons_snapshot() -> u16 {
+    PAD_BUTTONS.load(Ordering::Relaxed) as u16
+}
 
 /// Records the active FidelityFX upscaler version string (e.g. `"4.1.2"` or
 /// `"3.1.6"`), for the panel's label.
