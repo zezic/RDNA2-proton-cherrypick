@@ -1638,8 +1638,14 @@ mod host {
                 );
             }
             // The first connected pad's buttons, not this slot's: the title
-            // polls empty slots too, and 0 from one would hide another's.
-            let buttons = self.pads.iter().flatten().next().map_or(0, |pad| pad.buttons as u16);
+            // polls empty slots too, and 0 from one would hide another's. The
+            // HLE's bits are the console's; the menu's chords name XInput's.
+            let buttons = self.pads.iter().flatten().next().map_or(0, |pad| {
+                BUTTONS
+                    .iter()
+                    .filter(|(_, bit)| pad.buttons & bit != 0)
+                    .fold(0, |all, &(host, _)| all | host)
+            });
             victory_gpu::external::pad_buttons(buttons);
             // The F1 settings menu takes the pad while it is open, as it takes
             // the keyboard: its chords and navigation never reach the title.
