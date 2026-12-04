@@ -18,7 +18,7 @@
 //! and copied onto the swap chain's buffer, in the middle of the picture,
 //! with the game showing past its rounded corners.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -845,6 +845,17 @@ pub(super) struct Menu {
     failed: bool,
 }
 
+/// The pad's `LB+RB+Start` (the panel sees it with the physical XInput state
+/// that also carries `LB+RB+Back`) asks for the performance page: set here,
+/// taken by the menu's next look.
+static PERFORMANCE_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Opens the F1 menu on its performance page, from the pad's chord.
+pub(super) fn request_performance() {
+    PERFORMANCE_WANTED.store(true, Ordering::Relaxed);
+    crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+}
+
 impl Menu {
     pub(super) fn new() -> Menu {
         let off = std::env::var_os("VICTORY_MENU").is_some_and(|v| v == "0");
@@ -1103,6 +1114,13 @@ impl Menu {
     pub(super) fn frame(&mut self) {
         if self.failed {
             return;
+        }
+        if PERFORMANCE_WANTED.swap(false, Ordering::Relaxed) {
+            crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+            self.page = Some(PERFORMANCE);
+            self.at = usize::from(!folder_items(PERFORMANCE).is_empty());
+            self.note.clear();
+            self.changed = true;
         }
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {

@@ -10,14 +10,14 @@ use std::ffi::OsStr;
 
 /// The separate 3840x2160 interface plane requires an exact integer multiple
 /// scale factor (2x for 1080p, 3x for 720p) and the split-display pool; at
-/// 1440p the plane is downsampled by 1.5x.
+/// 1440p the plane is downsampled by 1.5x, and at 4K it stays 1:1.
 pub(super) fn supports(output: (u32, u32)) -> bool {
-    matches!(output, (1920, 1080) | (1280, 720) | (2560, 1440))
+    matches!(output, (1920, 1080) | (1280, 720) | (2560, 1440) | (3840, 2160))
 }
 
-/// Enabled for `(1920, 1080)` and `(2560, 1440)` whenever the two-plane
-/// compositor is active unless `VICTORY_UI_PLANE=0`; for `(1280, 720)` when
-/// `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`.
+/// Enabled for `(1920, 1080)`, `(2560, 1440)` and `(3840, 2160)` whenever the
+/// two-plane compositor is active unless `VICTORY_UI_PLANE=0`; for
+/// `(1280, 720)` when `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`.
 pub(super) fn requested(
     output: (u32, u32),
     ui_plane: Option<&OsStr>,
@@ -30,7 +30,7 @@ pub(super) fn requested(
     let one = Some(OsStr::new("1"));
     let zero = Some(OsStr::new("0"));
     match output {
-        (1920, 1080) | (2560, 1440) => ui_plane != zero,
+        (1920, 1080) | (2560, 1440) | (3840, 2160) => ui_plane != zero,
         (1280, 720) => ui_plane == one || ui_plane_720 == one,
         _ => false,
     }

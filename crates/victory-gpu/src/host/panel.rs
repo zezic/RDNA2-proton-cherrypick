@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
-    XINPUT_STATE, XInputGetState,
+    XINPUT_GAMEPAD_START, XINPUT_STATE, XInputGetState,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -263,17 +263,37 @@ fn apply(chord: Chord) {
     }
 }
 
+/// The pad's buttons: the title's own resolved pad (a DualSense over HID
+/// included) when it has read one, else the physical XInput state.
+fn pad_buttons() -> u16 {
+    let buttons = crate::external::pad_buttons_snapshot();
+    if buttons != 0 {
+        return buttons;
+    }
+    for slot in 0..4u32 {
+        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        // SAFETY: room for the state; an unplugged slot answers non-zero.
+        if unsafe { XInputGetState(slot, &mut state) } == 0 {
+            return state.Gamepad.wButtons;
+        }
+    }
+    0
+}
+
 /// Whether the pad holds **LB + RB + Back**: the panel's toggle without a
 /// keyboard. A TV's Punktfunk client cannot send `F3`, so the pad carries it.
 fn gamepad_panel_chord() -> bool {
     const CHORD: u16 =
         XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK;
-    (0..4u32).any(|slot| {
-        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
-        // SAFETY: room for the state; an unplugged slot answers non-zero.
-        let connected = unsafe { XInputGetState(slot, &mut state) == 0 };
-        connected && (state.Gamepad.wButtons & CHORD) == CHORD
-    })
+    pad_buttons() & CHORD == CHORD
+}
+
+/// Whether the pad holds **LB + RB + Start**: the F1 menu's performance
+/// page without a keyboard (the panel's Back chord's sibling).
+fn gamepad_performance_chord() -> bool {
+    const CHORD: u16 =
+        XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_START;
+    pad_buttons() & CHORD == CHORD
 }
 
 fn toggle_panel() {
@@ -295,6 +315,8 @@ struct Hotkeys {
     held: u16,
     /// The pad chord on the frame before, so a hold toggles once.
     pad_chord: bool,
+    /// `LB+RB+Start` on the frame before.
+    pad_performance: bool,
 }
 
 impl Hotkeys {
@@ -346,6 +368,14 @@ impl Hotkeys {
             toggle_panel();
         }
         self.pad_chord = pad_chord;
+
+        // `LB+RB+Start`: the F1 menu's performance page, read from the same
+        // XInput state as the Back chord above.
+        let pad_performance = gamepad_performance_chord();
+        if pad_performance && !self.pad_performance {
+            super::menu::request_performance();
+        }
+        self.pad_performance = pad_performance;
     }
 }
 

@@ -382,6 +382,45 @@ pub unsafe fn write_at(base: usize, size: usize, at: usize, stock: &[u8], code: 
     Patched::Done
 }
 
+/// `VICTORY_FSR_4K`'s path draws the scene at the title's own 4K SDR mode,
+/// with the interface left in the scene; this gives it the separate 4K
+/// interface plane too, so frame generation does not interpolate the HUD.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_ui_plane(
+    base: usize,
+    size: usize,
+    output: (u32, u32),
+    plane: (u32, u32),
+) -> bool {
+    let Some(stub) = ui_plane::code_page(&ui_plane::defaults_stub(plane.0, plane.1)) else {
+        return false;
+    };
+    if unsafe {
+        matches(base, size, &ui_plane::DEFAULTS) != Patched::Done
+            || matches(base, size, &ui_plane::POOL_SIZE) != Patched::Done
+    } {
+        return false;
+    }
+    let value = format!("{}x{} scene, {}x{} interface", output.0, output.1, plane.0, plane.1);
+    let pool = ui_plane::pool_size(output, plane);
+    let done = [
+        unsafe { write(base, size, &POOL_CHECK, &pool_check_code()) },
+        unsafe { write(base, size, &ui_plane::POOL_SIZE, &ui_plane::pool_size_code(pool)) },
+        unsafe { write(base, size, &ui_plane::DEFAULTS, &ui_plane::defaults_code(stub)) },
+    ];
+    let ok = done.iter().all(|d| *d == Patched::Done);
+    if ok {
+        tracing::info!(value, "resolution: separate interface plane");
+    } else {
+        tracing::warn!(?done, value, "resolution: no separate interface plane");
+    }
+    ok
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -428,7 +467,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
             asked.push((&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec(), value.clone()));
             asked.push((&OUTPUT, code, value));
         } else if wanted
-            && (w, h) == (2560, 1440)
+            && matches!((w, h), (2560, 1440) | (3840, 2160))
             && unsafe {
                 matches(base, size, &ui_plane::DEFAULTS) == Patched::Done
                     && matches(base, size, &ui_plane::POOL_SIZE) == Patched::Done

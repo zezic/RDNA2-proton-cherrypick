@@ -344,6 +344,19 @@ pub fn run(
     // each off without it). Independent of the output size, so also applied
     // when the title's own FidelityFX path sets that.
     #[cfg(windows)]
+    if execute && fsr.is_some() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            victory_loader::resolution::apply_ui_plane(
+                image.base(),
+                size,
+                (3840, 2160),
+                (3840, 2160),
+            )
+        };
+    }
+    #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
