@@ -263,21 +263,20 @@ fn apply(chord: Chord) {
     }
 }
 
-/// The pad's buttons: the title's own resolved pad (a DualSense over HID
-/// included) when it has read one, else the physical XInput state.
+/// The pad's buttons: the physical XInput state when a host pad is there,
+/// else the title's own resolved pad (a DualSense over HID included).
 fn pad_buttons() -> u16 {
-    let buttons = crate::external::pad_buttons_snapshot();
-    if buttons != 0 {
-        return buttons;
-    }
     for slot in 0..4u32 {
         let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
         // SAFETY: room for the state; an unplugged slot answers non-zero.
         if unsafe { XInputGetState(slot, &mut state) } == 0 {
-            return state.Gamepad.wButtons;
+            let buttons = state.Gamepad.wButtons;
+            if buttons != 0 {
+                return buttons;
+            }
         }
     }
-    0
+    crate::external::pad_buttons_snapshot()
 }
 
 /// Whether the pad holds **LB + RB + Back**: the panel's toggle without a
@@ -373,6 +372,7 @@ impl Hotkeys {
         // XInput state as the Back chord above.
         let pad_performance = gamepad_performance_chord();
         if pad_performance && !self.pad_performance {
+            tracing::info!("settings menu: panel LB+RB+Start");
             super::menu::request_performance();
         }
         self.pad_performance = pad_performance;

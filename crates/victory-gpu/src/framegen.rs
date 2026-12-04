@@ -1507,6 +1507,20 @@ pub(crate) const DIRECT_BUFFERS: u32 = 3;
 /// sync interval: the pacing comes from where the present sits in the queue.
 pub(crate) const DIRECT_SYNC_INTERVAL: u32 = 0;
 
+/// Whether the real frame is deferred into the next frame's submissions.
+/// At 15 fps and below the deferred image can land after the next generated
+/// one, so those present the real frame immediately after the generated one.
+pub(crate) fn defer_real() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let ms = std::env::var("VICTORY_FRAME_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        ms.is_none_or(|ms| ms < 60.0)
+    })
+}
+
 fn direct_failure(code: u32, what: &str) {
     if DIRECT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::debug!(
@@ -1529,12 +1543,34 @@ fn direct_failure(code: u32, what: &str) {
 pub(crate) struct Direct {
     /// Set by a prepare until its dispatch takes it.
     pub(crate) pending: Option<(u64, bool)>,
+    /// One set per command-list slot in the air: the frame's scene, generated
+    /// and real images and its interface plane are not overwritten while an
+    /// earlier present can still read them.
+    slots: Vec<SlotTextures>,
+    marks: Vec<Option<Marks>>,
+    us_per_tick: f64,
+    /// The plain swap chain's frame latency handle, waited on before its
+    /// back buffer is written again (two presents an app frame would
+    /// otherwise queue six deep at `VKD3D_SWAPCHAIN_LATENCY_FRAMES=6`).
+    pub(crate) latency_event: Option<HANDLE>,
+}
+
+#[derive(Default)]
+struct SlotTextures {
     scene: Option<ID3D12Resource>,
     generated: Option<ID3D12Resource>,
     real: Option<ID3D12Resource>,
+    ui: Option<ID3D12Resource>,
     cleared: Option<[u32; 4]>,
-    marks: Vec<Option<Marks>>,
-    us_per_tick: f64,
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        if let Some(event) = self.latency_event.take() {
+            // SAFETY: a handle from GetFrameLatencyWaitableObject, ours to close.
+            let _ = unsafe { CloseHandle(event) };
+        }
+    }
 }
 
 pub(crate) struct DirectTextures {
@@ -1879,11 +1915,9 @@ impl Presentation {
             proxy: None,
             direct: Some(Direct {
                 pending: None,
-                scene: None,
-                generated: None,
-                real: None,
-                cleared: None,
+                slots: Vec::new(),
                 marks: Vec::new(),
+                latency_event: None,
                 us_per_tick: if frequency > 0 {
                     1e6 / frequency as f64
                 } else {
@@ -2804,19 +2838,51 @@ impl Presentation {
     }
     /// G's bars are cleared here when the frame moved, as the generator writes
     /// only `rect`.
-    pub(crate) fn real_texture(&self) -> Option<ID3D12Resource> {
-        self.direct.as_ref()?.real.clone()
+    pub(crate) fn real_texture(&self, slot: usize) -> Option<ID3D12Resource> {
+        self.direct.as_ref()?.slots.get(slot)?.real.clone()
+    }
+
+    /// Takes the plain swap chain's frame latency handle, so the direct path
+    /// can wait for the images it queued before writing a back buffer again.
+    pub(crate) fn attach_latency(&mut self, chain: &IDXGISwapChain3) {
+        let Some(d) = &mut self.direct else { return };
+        if d.latency_event.is_some() {
+            return;
+        }
+        let Ok(chain) = chain.cast::<IDXGISwapChain2>() else { return };
+        // SAFETY: a live plain swap chain of ours.
+        let result = unsafe { chain.SetMaximumFrameLatency(2) };
+        if result.is_err() {
+            tracing::warn!(error = ?result, "FidelityFX frame generation (direct): swap chain frame latency not set");
+            return;
+        }
+        // SAFETY: a live plain swap chain of ours.
+        let event = unsafe { chain.GetFrameLatencyWaitableObject() };
+        if event.is_invalid() {
+            tracing::warn!("FidelityFX frame generation (direct): no frame latency waitable object");
+            return;
+        }
+        tracing::info!("FidelityFX frame generation (direct): the swap chain's frame latency is 2, waited on before a back buffer is written again");
+        d.latency_event = Some(event);
+    }
+
+    pub(crate) fn direct_latency_event(&self) -> Option<HANDLE> {
+        self.direct.as_ref()?.latency_event
     }
 
     pub(crate) fn direct_textures(
         &mut self,
         host: &crate::host::Host,
         list: &HostList,
+        slot: usize,
         display: [u32; 2],
         rect: [u32; 4],
     ) -> Option<DirectTextures> {
         use windows::Win32::Graphics::Direct3D12::*;
         let d = self.direct.as_mut()?;
+        if d.slots.len() <= slot {
+            d.slots.resize_with(slot + 1, SlotTextures::default);
+        }
         let stale = |t: &Option<ID3D12Resource>| {
             t.as_ref().is_none_or(|t| {
                 // SAFETY: a live resource.
@@ -2824,30 +2890,31 @@ impl Presentation {
                 [have.Width as u32, have.Height] != display
             })
         };
-        if stale(&d.scene) || stale(&d.generated) || stale(&d.real) {
+        let s = &mut d.slots[slot];
+        if stale(&s.scene) || stale(&s.generated) || stale(&s.real) {
             let read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
             let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            d.scene = display_texture(host, display, target, read, "scene");
-            d.generated = display_texture(
+            s.scene = display_texture(host, display, target, read, "scene");
+            s.generated = display_texture(
                 host,
                 display,
                 target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 read,
                 "generated",
             );
-            d.real = display_texture(host, display, target, REAL_STATE, "real");
-            d.cleared = None;
+            s.real = display_texture(host, display, target, REAL_STATE, "real");
+            s.cleared = None;
         }
         let textures = DirectTextures {
-            scene: d.scene.clone()?,
-            generated: d.generated.clone()?,
-            real: d.real.clone()?,
+            scene: s.scene.clone()?,
+            generated: s.generated.clone()?,
+            real: s.real.clone()?,
         };
         let generated = &textures.generated;
         list.keep(&textures.scene);
         list.keep(generated);
         list.keep(&textures.real);
-        if d.cleared != Some(rect) {
+        if s.cleared != Some(rect) {
             let read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
             let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
             // SAFETY: an open list; G lives through it.
@@ -2862,7 +2929,7 @@ impl Presentation {
                 list.list
                     .ResourceBarrier(&[crate::host::transition(generated, target, read)]);
             }
-            d.cleared = Some(rect);
+            s.cleared = Some(rect);
         }
         Some(textures)
     }
@@ -3079,7 +3146,7 @@ impl Presentation {
             });
             return None;
         }
-        let (own, fresh) = self.ui_texture_for(host, display)?;
+        let (own, fresh) = self.ui_texture_for(host, slot, display)?;
         if fresh && !same_size {
             let screen = display;
             tracing::info!(plane = ?[desc.Width as u32, desc.Height], ?screen, ?rect,
@@ -3163,10 +3230,11 @@ impl Presentation {
         &mut self,
         host: &crate::host::Host,
         list: &HostList,
+        slot: usize,
         display: [u32; 2],
     ) -> Option<UiPlane> {
         use windows::Win32::Graphics::Direct3D12::*;
-        let (own, _) = self.ui_texture_for(host, display)?;
+        let (own, _) = self.ui_texture_for(host, slot, display)?;
         list.keep(&own);
         // SAFETY: an open list; the texture lives through it.
         unsafe {
@@ -3189,16 +3257,22 @@ impl Presentation {
     fn ui_texture_for(
         &mut self,
         host: &crate::host::Host,
+        slot: usize,
         display: [u32; 2],
     ) -> Option<(ID3D12Resource, bool)> {
         use windows::Win32::Graphics::Direct3D12::*;
-        let fresh = self.ui_texture.as_ref().is_none_or(|t| {
+        let d = self.direct.as_mut()?;
+        if d.slots.len() <= slot {
+            d.slots.resize_with(slot + 1, SlotTextures::default);
+        }
+        let s = &mut d.slots[slot];
+        let fresh = s.ui.as_ref().is_none_or(|t| {
             // SAFETY: a live resource.
             let have = unsafe { t.GetDesc() };
             [have.Width as u32, have.Height] != display
         });
         if fresh {
-            self.ui_texture = Some(display_texture(
+            s.ui = Some(display_texture(
                 host,
                 display,
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -3206,7 +3280,7 @@ impl Presentation {
                 "interface plane",
             )?);
         }
-        Some((self.ui_texture.clone()?, fresh))
+        Some((s.ui.clone()?, fresh))
     }
 }
 

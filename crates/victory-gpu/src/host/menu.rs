@@ -680,19 +680,20 @@ impl PadHeld {
     /// menu is open or not, and D-pad/A/B as the menu's own keys while it is.
     /// A chord's direction picks a preset, not a row, so it does not move too.
     fn presses(&mut self, out: &mut Vec<u16>) {
-        // The title's own pad path (including a DualSense over HID) has
-        // already resolved the buttons; the physical XInput state need not
-        // carry Start. Fall back to XInput only before the title has read it.
-        let mut buttons = crate::external::pad_buttons_snapshot();
-        if buttons == 0 {
-            for slot in 0..4 {
-                let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
-                // SAFETY: room for the state; an unplugged slot answers non-zero.
-                if unsafe { XInputGetState(slot, &mut state) } == 0 {
-                    buttons = state.Gamepad.wButtons;
-                    break;
-                }
+        // The physical XInput state first (the same the title's own pad
+        // reads), else the title's resolved pad for a DualSense over HID: a
+        // stored snapshot can go stale when the title stops polling.
+        let mut buttons = 0u16;
+        for slot in 0..4 {
+            let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+            // SAFETY: room for the state; an unplugged slot answers non-zero.
+            if unsafe { XInputGetState(slot, &mut state) } == 0 {
+                buttons = state.Gamepad.wButtons;
+                break;
             }
+        }
+        if buttons == 0 {
+            buttons = crate::external::pad_buttons_snapshot();
         }
         const CHORD: u16 = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER;
         let pressed = buttons & !self.buttons;

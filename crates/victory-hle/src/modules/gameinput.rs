@@ -1646,6 +1646,10 @@ mod host {
                     .filter(|(_, bit)| pad.buttons & bit != 0)
                     .fold(0, |all, &(host, _)| all | host)
             });
+            static LAST_PAD: AtomicU32 = AtomicU32::new(0);
+            if LAST_PAD.swap(u32::from(buttons), Ordering::Relaxed) != u32::from(buttons) {
+                tracing::info!(buttons = format_args!("{buttons:#06x}"), "settings menu: pad snapshot");
+            }
             victory_gpu::external::pad_buttons(buttons);
             // The F1 settings menu takes the pad while it is open, as it takes
             // the keyboard: its chords and navigation never reach the title.
